@@ -1,21 +1,3 @@
-//! This example showcases how to notify a connected client via BLE of new SAADC data.
-//! Using, for example, nRF-Connect on iOS/Android we can connect to the device "HelloRust"
-//! and see the battery level characteristic getting updated in real-time.
-//!
-//! The SAADC is initialized in single-ended mode and a single measurement is taken every second.
-//! This value is then used to update the battery_level characteristic.
-//! We are using embassy-time for time-keeping purposes.
-//! Everytime a new value is recorded, it gets sent to the connected clients via a GATT Notification.
-//!
-//! The ADC doesn't gather data unless a valid connection exists with a client. This is guaranteed
-//! by using the "select" crate to wait for either the `gatt_server::run` future or the `adc_fut` future
-//! to complete.
-//!
-//! Only a single BLE connection is supported in this example so that RAM usage remains minimal.
-//!
-//! The internal RC oscillator is used to generate the LFCLK.
-//!
-
 #![no_std]
 #![no_main]
 use defmt_rtt as _; // global logger
