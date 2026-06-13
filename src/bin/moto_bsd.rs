@@ -61,6 +61,7 @@ async fn data_producer(
     saadc: &mut Saadc<'_, 1>,
 ) {
     let mut phone_override: Option<bool> = None;
+    let mut last_led: Option<LedMode> = None;
 
     loop {
         // Poll phone radar power override (non-blocking).
@@ -96,9 +97,13 @@ async fn data_producer(
                 }
                 let _ = server.bsd.radar_power_set(&(radar_active as u8));
 
-                // LED: sleep if USB and radar off
-                if usb && !radar_active {
-                    LED_MODE.signal(LedMode::Sleep);
+                // LED: only signal on state change (not every 5s).
+                let led_mode = if usb && !radar_active { Some(LedMode::Sleep) } else { None };
+                if led_mode != last_led {
+                    last_led = led_mode;
+                    if let Some(m) = led_mode {
+                        LED_MODE.signal(m);
+                    }
                 }
 
                 let status = device::build_device_status(saadc, radar_active).await;

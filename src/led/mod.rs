@@ -1,4 +1,4 @@
-//! Status LED driver — PWM breathing effect on P0.15.
+//! Status LED driver — PWM breathing effect on P0.15 (active-low).
 //!
 //! Controlled exclusively via LED_MODE signal. Higher-level code
 //! (data_producer for USB, phone writes via GATT) sets the mode.
@@ -25,12 +25,13 @@ pub static LED_MODE: Signal<CriticalSectionRawMutex, LedMode> = Signal::new();
 /// Signal to update battery percentage (0-100).
 pub static BATT_PCT_SIGNAL: Signal<CriticalSectionRawMutex, u8> = Signal::new();
 
-/// Sine-wave-ish lookup table for breathing effect (32 entries, scaled to 0..COUNTER_TOP).
+/// Sine-wave-ish lookup table for breathing effect.
+/// Active-low: 0 = LED fully ON, COUNTER_TOP = LED fully OFF.
 static BREATH_TABLE: [u16; 32] = [
-    0,    6,   25,   56,   100,  156,  221,  296,
-    378,  462,  550,  634,  715,  787,  850,  900,
-    937,  962,  975,  975,  962,  937,  900,  850,
-    787,  715,  634,  550,  462,  378,  296,  221,
+    1000, 993, 974, 943, 900, 843, 778, 703,
+    621,  537, 450, 365, 284, 212, 150, 100,
+    62,   37,  25,  25,  37,  62,  100, 150,
+    212,  284, 365, 450, 537, 621, 703, 778,
 ];
 
 const COUNTER_TOP: u16 = 1000;
@@ -48,7 +49,7 @@ pub async fn led_task(
     let mut mode = LedMode::Sleep;
     let mut step: usize = 0;
 
-    pwm.set_duty(0, 0);
+    pwm.set_duty(0, COUNTER_TOP); // Active-low: HIGH = LED off
     pwm.enable();
     info!("LED started (sleep)");
 
@@ -63,17 +64,17 @@ pub async fn led_task(
 
         match mode {
             LedMode::Sleep => {
-                pwm.set_duty(0, 0);
+                pwm.set_duty(0, COUNTER_TOP); // HIGH = off
                 Timer::after(Duration::from_secs(1)).await;
             }
             LedMode::Startup => {
-                pwm.set_duty(0, COUNTER_TOP);
+                pwm.set_duty(0, 0); // LOW = full on
                 Timer::after(Duration::from_millis(100)).await;
             }
             LedMode::Normal => {
                 pwm.set_duty(0, BREATH_TABLE[step]);
                 step = (step + 1) % BREATH_TABLE.len();
-                Timer::after(Duration::from_millis(125)).await;
+                Timer::after(Duration::from_millis(50)).await;
             }
             LedMode::Error => {
                 pwm.set_duty(0, BREATH_TABLE[step]);
