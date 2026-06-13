@@ -5,7 +5,7 @@
 //!   - nRF52840 SAADC with VREF = 3.3V internal reference
 //!   - LiPo nominal voltage: 3.2V (empty) ~ 4.2V (full)
 
-use defmt::warn;
+use crate::error::{LogError, SystemError};
 use embassy_nrf::saadc::Saadc;
 
 // ─── ProMicro nRF52840 Hardware Constants ───────────────────────────
@@ -30,15 +30,10 @@ const LIPO_FULL_MV: u32 = 4200;
 /// LiPo empty voltage (mV) — below this, the cell is damaged.
 const LIPO_EMPTY_MV: u32 = 3200;
 
-/// Low battery warning threshold (mV) — ~10% capacity.
-const LIPO_WARNING_MV: u32 = 3400;
-
-/// Critical battery threshold (mV) — should enter deep sleep.
-const LIPO_CRITICAL_MV: u32 = 3200;
-
 // ─── Device Status ───────────────────────────────────────────────────
 
-/// Device status payload for BLE notification.
+/// Device status (battery + temperature + flags).
+/// Battery percentage is reported separately via standard BAS (0x2A19).
 #[derive(Clone, Copy)]
 #[derive(defmt::Format)]
 pub struct DeviceStatus {
@@ -48,25 +43,23 @@ pub struct DeviceStatus {
     pub batt_pct: u8,
     /// Temperature in decidegrees Celsius (e.g., 255 = 25.5°C).
     pub temp_decideg: i16,
-    /// Flags:
-    ///   bit0: radar online
-    ///   bit1: USB power / charging
-    ///   bit2: low battery warning
-    ///   bit3: battery critical
-    ///   bits 4-7: reserved
+    /// Flags — hi nibble = radar, lo nibble = system:
+    ///   bit4: radar powered (P0.13=HIGH)
+    ///   bit5: radar comm error (no BSD frames)
+    ///   bit0: USB charging
+    ///   bit1: battery not detected (floating pin)
+    ///   others reserved
     pub flags: u8,
 }
 
 impl DeviceStatus {
-    /// Serialize to 8-byte BLE notification payload.
-    /// Layout: [batt_mv_lo, batt_mv_hi, batt_pct, temp_lo, temp_hi, flags, reserved×2]
-    pub fn to_bytes(&self) -> [u8; 8] {
-        let mut buf = [0u8; 8];
+    /// Serialize to 5-byte BLE notification payload.
+    /// Layout: [batt_mv_lo, batt_mv_hi, temp_lo, temp_hi, flags]
+    pub fn to_bytes(&self) -> [u8; 5] {
+        let mut buf = [0u8; 5];
         buf[0..2].copy_from_slice(&self.batt_mv.to_le_bytes());
-        buf[2] = self.batt_pct;
-        buf[3..5].copy_from_slice(&self.temp_decideg.to_le_bytes());
-        buf[5] = self.flags;
-        // bytes 6-7 reserved
+        buf[2..4].copy_from_slice(&self.temp_decideg.to_le_bytes());
+        buf[4] = self.flags;
         buf
     }
 }
@@ -79,8 +72,7 @@ pub async fn read_battery_mv(saadc: &mut Saadc<'_, 1>) -> u16 {
     saadc.sample(&mut buf).await;
     let raw = buf[0];
     if raw < 0 {
-        warn!("battery ADC negative: {}", raw);
-        return 0;
+        return 0; // Floating pin noise — no battery connected
     }
     let adc_val = raw as u32;
     // ADC voltage at pin = adc_val / ADC_MAX * VREF_MV
@@ -138,25 +130,31 @@ pub fn read_temperature() -> i16 {
 /// Build complete device status, combining all sensors.
 pub async fn build_device_status(
     saadc: &mut Saadc<'_, 1>,
-    radar_online: bool,
+    radar_powered: bool,
+    radar_comm_ok: bool,
 ) -> DeviceStatus {
     let batt_mv = read_battery_mv(saadc).await;
     let batt_pct = lipo_voltage_to_pct(batt_mv);
     let temp_decideg = read_temperature();
-    let usb_power = is_usb_connected();
 
     let mut flags: u8 = 0;
-    if radar_online {
-        flags |= 0x01; // bit0: radar online
+    // Hi nibble (bits 4-7): radar status
+    if radar_powered {
+        flags |= 0x10; // bit4: radar powered
     }
-    if usb_power {
-        flags |= 0x02; // bit1: USB power / charging
+    if !radar_comm_ok {
+        flags |= 0x20; // bit5: radar comm error (inverted: error=1)
     }
-    if batt_mv <= LIPO_WARNING_MV as u16 {
-        flags |= 0x04; // bit2: low battery warning
+    // Lo nibble (bits 0-3): system status
+    if is_usb_connected() {
+        flags |= 0x01; // bit0: USB charging
     }
-    if batt_mv <= LIPO_CRITICAL_MV as u16 {
-        flags |= 0x08; // bit3: battery critical
+    if batt_mv < 100 {
+        flags |= 0x02; // bit1: battery not detected
+    }
+    if batt_mv <= LIPO_EMPTY_MV as u16 && batt_mv > 100 {
+        // Only fire if a battery is actually present (>100mV rules out floating pin).
+        SystemError::BatteryCritical { batt_mv }.log();
     }
 
     DeviceStatus {

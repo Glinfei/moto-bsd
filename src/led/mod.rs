@@ -22,9 +22,6 @@ pub enum LedMode {
 /// Signal to update LED mode.
 pub static LED_MODE: Signal<CriticalSectionRawMutex, LedMode> = Signal::new();
 
-/// Signal to update battery percentage (0-100).
-pub static BATT_PCT_SIGNAL: Signal<CriticalSectionRawMutex, u8> = Signal::new();
-
 /// Sine-wave-ish lookup table for breathing effect.
 /// Active-low: 0 = LED fully ON, COUNTER_TOP = LED fully OFF.
 static BREATH_TABLE: [u16; 32] = [

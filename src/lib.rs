@@ -2,6 +2,7 @@
 
 pub mod bsd;
 pub mod device;
+pub mod error;
 pub mod led;
 pub mod radar;
 

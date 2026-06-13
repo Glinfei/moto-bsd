@@ -8,8 +8,10 @@ version = "0.1.0"
 default = [
     "ble-gatt-server",
     "nrf52840",
+    "debug"
 ]
 
+debug = []
 ble-gatt-server = ["nrf-softdevice/ble-gatt-server"]
 
 nrf52840 = [
@@ -24,6 +26,7 @@ embassy-executor = { version = "0.7.0", features = ["arch-cortex-m", "executor-t
 embassy-time = { version = "0.4.0", features = ["defmt", "defmt-timestamp-uptime"] }
 embassy-nrf = { version = "0.3.0", features = ["defmt", "gpiote", "time-driver-rtc1", "nfc-pins-as-gpio"] }
 embassy-sync = { version = "0.6.0", features = ["defmt"] }
+embedded-io-async = "0.6.1"
 cortex-m-rt = "0.7.3"
 defmt = "1"
 defmt-rtt = "1"
@@ -31,6 +34,7 @@ panic-probe = { version = "1", features = ["print-defmt"] }
 nrf-softdevice = { version = "0.1.0", path = "../nrf-softdevice/nrf-softdevice", features = ["defmt", "ble-peripheral", "critical-section-impl"] }
 futures = { version = "0.3.29", default-features = false }
 heapless = "0.9"
+static_cell = "2"
 nrf-pac = "0.1.0"
 
 nrf-softdevice-s140 = { version = "0.1.1", path = "../nrf-softdevice/nrf-softdevice-s140", optional = true }
@@ -38,3 +42,11 @@ nrf-softdevice-s140 = { version = "0.1.1", path = "../nrf-softdevice/nrf-softdev
 [[bin]]
 name = "moto_bsd"
 required-features = ["ble-gatt-server"]
+
+# Full debug info for probe-rs debugging
+[profile.dev]
+debug = 2
+opt-level = 1
+
+# VSCode + probe-rs debug launch configuration
+# Install "probe-rs.probe-rs-debugger" extension, then F5 to debug.

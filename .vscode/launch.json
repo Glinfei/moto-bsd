@@ -1,0 +1,39 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            // VSCode + probe-rs extension (nRF52 + softdevice: don't halt at reset)
+            "type": "probe-rs-debug",
+            "request": "launch",
+            "name": "probe-rs debug",
+            "chip": "nRF52840_xxAA",
+            "flashingConfig": {
+                "flashingEnabled": true,
+                "haltAfterReset": false,
+                "restoreUnwrittenBytes": true
+            },
+            "coreConfigs": [
+                {
+                    "programBinary": "target/thumbv7em-none-eabihf/debug/moto_bsd"
+                }
+            ],
+            "rttEnabled": true,
+            "consoleLogLevel": "Info"
+        },
+        {
+            // J-Link GDB Server (local TCP)
+            "type": "cortex-debug",
+            "request": "launch",
+            "name": "J-Link GDB debug",
+            "servertype": "jlink",
+            "cwd": "${workspaceFolder}",
+            "device": "nRF52840_xxAA",
+            "executable": "target/thumbv7em-none-eabihf/debug/moto_bsd",
+            "runToEntryPoint": "main",
+            "rttConfig": {
+                "enabled": true,
+                "address": "auto"
+            }
+        }
+    ]
+}

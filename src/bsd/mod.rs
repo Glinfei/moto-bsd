@@ -182,7 +182,12 @@ fn get_side(angle_deg: i8) -> Option<Side> {
 }
 
 impl BsdAlertResult {
-    /// Serialize alert result for BLE target_details notification payload.
+    /// Encode left+right alert levels into a single byte: hi-nibble=left, lo-nibble=right.
+    pub fn alert_status_byte(&self) -> u8 {
+        (self.left_level as u8) << 4 | (self.right_level as u8)
+    }
+
+    /// Serialize for BLE target_details notification (variable-length).
     /// Format: [count: u8, (range, angle, vel, obj_id, level, side) × N]
     pub fn to_notification_payload(&self) -> Vec<u8, 48> {
         let mut data: Vec<u8, 48> = Vec::new();

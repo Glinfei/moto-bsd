@@ -1,33 +1,63 @@
-/// BSD GATT service UUID: b1d30000-9e3f-4b1e-8a3e-7f2b1c3d5e7f
+//! BLE GATT services:
+//!   - 0x180A Device Information Service (standard)
+//!   - 0x180F Battery Service (standard)
+//!   - b1d30000-... Moto-BSD Service (custom)
+
+/// 128-bit UUID for the custom Moto-BSD service (big-endian, as used in advertisements).
+pub const BSD_SERVICE_UUID: [u8; 16] = [
+    0xb1, 0xd3, 0x00, 0x00, 0x9e, 0x3f, 0x4b, 0x1e,
+    0x8a, 0x3e, 0x7f, 0x2b, 0x1c, 0x3d, 0x5e, 0x7f,
+];
+
+// ── Standard: Device Information Service (0x180A) ──────────────────
+
+#[nrf_softdevice::gatt_service(uuid = "180a")]
+pub struct DeviceInfoService {
+    /// Firmware revision string, e.g., "0.1.0".
+    #[characteristic(uuid = "2a26", read)]
+    pub firmware_revision: heapless::String<8>,
+}
+
+// ── Standard: Battery Service (0x180F) ─────────────────────────────
+
+#[nrf_softdevice::gatt_service(uuid = "180f")]
+pub struct BatteryService {
+    /// Battery level: 0-100%.
+    #[characteristic(uuid = "2a19", read, notify)]
+    pub battery_level: u8,
+}
+
+// ── Custom: Moto-BSD Service (b1d30000-...) ────────────────────────
+
 #[nrf_softdevice::gatt_service(uuid = "b1d30000-9e3f-4b1e-8a3e-7f2b1c3d5e7f")]
 pub struct BsdService {
-    /// Left blind spot alert: 0 = NoAlert, 1 = Warning, 2 = Critical.
+    /// Combined alert: hi-nibble=left(0/1/2), lo-nibble=right(0/1/2).
     #[characteristic(uuid = "b1d30001-9e3f-4b1e-8a3e-7f2b1c3d5e7f", read, notify)]
-    pub alert_left: u8,
+    pub alert_status: u8,
 
-    /// Right blind spot alert: 0 = NoAlert, 1 = Warning, 2 = Critical.
-    #[characteristic(uuid = "b1d30004-9e3f-4b1e-8a3e-7f2b1c3d5e7f", read, notify)]
-    pub alert_right: u8,
-
-    /// Target details: packed BSD objects (variable length up to 48 bytes).
+    /// Target details: variable-length packed BSD objects (up to 48B).
     #[characteristic(uuid = "b1d30002-9e3f-4b1e-8a3e-7f2b1c3d5e7f", notify)]
-    pub target_details: [u8; 48],
+    pub target_details: heapless::Vec<u8, 48>,
 
-    /// Device status: [batt_mv_lo, batt_mv_hi, batt_pct, temp_lo, temp_hi, flags, reserved×2]
+    /// Device status: [batt_mv_lo, batt_mv_hi, temp_lo, temp_hi, flags]
     #[characteristic(uuid = "b1d30003-9e3f-4b1e-8a3e-7f2b1c3d5e7f", read, notify)]
-    pub device_status: [u8; 8],
+    pub device_status: [u8; 5],
 
-    /// Radar power: 0 = off, 1 = on. Phone-controlled hardware power switch.
+    /// Radar power: 0=off, 1=on.
     #[characteristic(uuid = "b1d30005-9e3f-4b1e-8a3e-7f2b1c3d5e7f", read, write)]
     pub radar_power: u8,
 
-    /// LED debug: 0=off, 1=PWM full, 2=PWM breathing, 3=PWM fast, 4=GPIO high.
+    /// LED debug: 0=off, 1=full, 2=breath, 3=fast. Only available with `debug` feature.
+    #[cfg(feature = "debug")]
     #[characteristic(uuid = "b1d30006-9e3f-4b1e-8a3e-7f2b1c3d5e7f", read, write)]
     pub led_test: u8,
 }
 
-/// Aggregated GATT server.
+// ── Combined Server ─────────────────────────────────────────────────
+
 #[nrf_softdevice::gatt_server]
 pub struct Server {
+    pub dis: DeviceInfoService,
+    pub bas: BatteryService,
     pub bsd: BsdService,
 }

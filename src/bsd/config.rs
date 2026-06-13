@@ -28,8 +28,5 @@ pub const MIN_CONSECUTIVE_DETECTIONS: u8 = 2;
 /// Radar timeout: if no valid frame received for this many ms, consider radar offline.
 pub const RADAR_TIMEOUT_MS: u64 = 5000;
 
-/// Minimum notification interval in ms (rate limiting for BLE notifications).
-pub const NOTIFICATION_INTERVAL_MS: u64 = 100;
-
 /// Device status update interval in ms.
 pub const DEVICE_STATUS_INTERVAL_MS: u64 = 5000;
