@@ -5,8 +5,7 @@ pub mod device;
 pub mod error;
 pub mod led;
 pub mod radar;
+pub mod signals;
 
-// ble module depends on nrf-softdevice proc macros, not suitable for lib-level testing.
-// It's used from the binary crate directly.
 #[cfg(feature = "ble-gatt-server")]
 pub mod ble;

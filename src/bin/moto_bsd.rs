@@ -33,10 +33,11 @@ use nrf_softdevice::{raw, Softdevice};
 use panic_probe as _;
 
 use moto_bsd::ble::{BatteryServiceEvent, BSD_SERVICE_UUID, BsdServiceEvent, Server, ServerEvent};
-use moto_bsd::bsd::config;
+use moto_bsd::bsd::{self, config};
 use moto_bsd::device;
-use moto_bsd::led::{self, LED_MODE, LedMode};
-use moto_bsd::radar::{self, radar_receiver_task, BSD_RESULT_CHANNEL, RADAR_PHONE_OVERRIDE, RADAR_POWER_CMD, RADAR_RESET_SIGNAL};
+use moto_bsd::led::{self, LedMode};
+use moto_bsd::signals::{BATTERY_FULL, BSD_RESULT_CHANNEL, LED_MODE, RADAR_PHONE_OVERRIDE, RADAR_POWER_CMD, RADAR_RESET_SIGNAL};
+use moto_bsd::radar::{self, radar_receiver_task};
 use static_cell::StaticCell;
 
 bind_interrupts!(struct Irqs {
@@ -56,20 +57,16 @@ async fn softdevice_task(sd: &'static Softdevice) -> ! {
     sd.run().await
 }
 
-/// Runs during BLE connection: BSD notifications + device status.
+/// Runs during BLE connection: BSD notifications + device status + power control.
 async fn data_producer(
     server: &Server,
     conn: &Connection,
     saadc: &mut Saadc<'_, 1>,
 ) {
     let mut phone_override: Option<bool> = None;
-    let mut last_led: Option<LedMode> = None;
     let mut last_bsd_frame = embassy_time::Instant::now();
-    let mut last_auto_off: bool = false;
 
     loop {
-        // Poll phone radar power override. Re-store after consuming so it
-        // persists across BLE reconnections.
         if let Some(ov) = RADAR_PHONE_OVERRIDE.try_take() {
             phone_override = ov;
             RADAR_PHONE_OVERRIDE.signal(ov);
@@ -81,52 +78,55 @@ async fn data_producer(
         ).await {
             Either::Left((result, _timer)) => {
                 last_bsd_frame = embassy_time::Instant::now();
-                let status = result.alert_status_byte();
-                let _ = server.bsd.alert_status_notify(conn, &status);
-                if !result.alerting_objects.is_empty() {
-                    let payload = result.to_notification_payload();
-                    let _ = server.bsd.target_details_notify(conn, &payload);
-                }
+                send_bsd_notifications(server, conn, &result);
             }
             Either::Right((_, _chan)) => {
-                let usb = device::is_usb_connected();
-
-                // Radar power: USB auto-off (once), phone can override.
-                let radar_active = match phone_override {
-                    Some(v) => v,
-                    None => {
-                        if usb && !last_auto_off {
-                            RADAR_POWER_CMD.signal(false);
-                            last_auto_off = true;
-                        }
-                        !usb // USB→off, battery→on
-                    }
-                };
-                let _ = server.bsd.radar_power_set(&(radar_active as u8));
-
-                // LED: only signal on state change (not every 5s).
-                let led_mode = if usb && !radar_active { Some(LedMode::Sleep) } else { None };
-                if led_mode != last_led {
-                    last_led = led_mode;
-                    if let Some(m) = led_mode {
-                        LED_MODE.signal(m);
-                    }
-                }
-
+                let radar_active = update_radar_power(phone_override, server);
                 let elapsed = embassy_time::Instant::now().duration_since(last_bsd_frame).as_millis();
                 let radar_comm_ok = elapsed < config::RADAR_TIMEOUT_MS as u64;
-                let status = device::build_device_status(saadc, radar_active, radar_comm_ok).await;
-                if status.batt_mv <= 3200 && status.batt_mv > 100 {
-                    LED_MODE.signal(LedMode::Error);
-                }
-                let _ = server.bas.battery_level_set(&status.batt_pct);
-                let _ = server.bas.battery_level_notify(conn, &status.batt_pct);
-                let status_bytes = status.to_bytes();
-                let _ = server.bsd.device_status_set(&status_bytes);
-                let _ = server.bsd.device_status_notify(conn, &status_bytes);
+                update_device_status(saadc, server, conn, radar_active, radar_comm_ok).await;
             }
         }
     }
+}
+
+fn send_bsd_notifications(server: &Server, conn: &Connection, result: &bsd::BsdAlertResult) {
+    let status = result.alert_status_byte();
+    let _ = server.bsd.alert_status_notify(conn, &status);
+    if !result.alerting_objects.is_empty() {
+        let payload = result.to_notification_payload();
+        let _ = server.bsd.target_details_notify(conn, &payload);
+    }
+    if result.left_level as u8 > 0 || result.right_level as u8 > 0 {
+        info!("BSD: {} obj(s), left={}, right={}",
+            result.alerting_objects.len(),
+            result.left_level as u8,
+            result.right_level as u8,
+        );
+    }
+}
+
+fn update_radar_power(phone_override: Option<bool>, server: &Server) -> bool {
+    let active = phone_override.unwrap_or(true); // default ON, only phone can turn off
+    let _ = server.bsd.radar_power_set(&(active as u8));
+    active
+}
+
+async fn update_device_status(
+    saadc: &mut Saadc<'_, 1>,
+    server: &Server,
+    conn: &Connection,
+    radar_active: bool,
+    radar_comm_ok: bool,
+) {
+    let status = device::build_device_status(saadc, radar_active, radar_comm_ok).await;
+    let full = device::is_usb_connected() && status.batt_pct >= 100;
+    BATTERY_FULL.signal(full);
+    let _ = server.bas.battery_level_set(&status.batt_pct);
+    let _ = server.bas.battery_level_notify(conn, &status.batt_pct);
+    let bytes = status.to_bytes();
+    let _ = server.bsd.device_status_set(&bytes);
+    let _ = server.bsd.device_status_notify(conn, &bytes);
 }
 
 #[embassy_executor::main]
@@ -204,6 +204,7 @@ async fn main(spawner: Spawner) {
     unwrap!(spawner.spawn(radar_receiver_task(uart)));
     unwrap!(spawner.spawn(led::led_task(p.P0_15, p.PWM0)));
     unwrap!(spawner.spawn(radar::radar_power_task(p.P0_13)));
+    unwrap!(spawner.spawn(radar::radar_watchdog_task()));
 
     // --- Advertising data ---
     static ADV_DATA: LegacyAdvertisementPayload = LegacyAdvertisementBuilder::new()
@@ -224,9 +225,9 @@ async fn main(spawner: Spawner) {
         let conn = unwrap!(peripheral::advertise_connectable(sd, adv, &peripheral::Config::default()).await);
         info!("Connected — radar ON");
 
-        // BLE connected: power ON radar, wake LED and radar parser.
+        // BLE connected: power ON radar and wake radar parser.
+        // LED is controlled by radar state: Normal=breathing, Error=fast blink.
         RADAR_POWER_CMD.signal(true);
-        LED_MODE.signal(LedMode::Startup);
         RADAR_RESET_SIGNAL.signal(());
 
         let data_fut = data_producer(&server, &conn, &mut saadc);
@@ -280,9 +281,8 @@ async fn main(spawner: Spawner) {
             };
         }
 
-        // BLE disconnected: power OFF radar, LED sleep.
-        RADAR_POWER_CMD.signal(false);
-        LED_MODE.signal(LedMode::Sleep);
-        info!("Disconnected — radar OFF, re-advertising...");
+        // BLE disconnected: keep radar alive for fast reconnect.
+        RADAR_RESET_SIGNAL.signal(()); // notify radar task
+        info!("Disconnected — re-advertising...");
     }
 }
