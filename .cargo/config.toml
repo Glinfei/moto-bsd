@@ -3,6 +3,7 @@
 #runner = "probe-rs run --chip nRF52832_xxAA"
 #runner = "probe-rs run --chip nRF52833_xxAA"
 runner = "probe-rs run --chip nRF52840_xxAA"
+#probe-rs download --chip nRF52840_xxAA --binary-format hex /home/glf/下载/xiao_nrf52840_ble_bootloader-0.11.0_s140_7.3.0.hex
 
 [build]
 # Pick ONE of these compilation targets
