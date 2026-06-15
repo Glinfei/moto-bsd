@@ -60,7 +60,8 @@ pub async fn led_task(p: embassy_nrf::peripherals::P0_15, pw: embassy_nrf::perip
             match radar {
                 RadarLedState::Off => { pwm.set_duty(0, TOP); Timer::after(Duration::from_secs(1)).await; }
                 RadarLedState::Ok => { pwm.set_duty(0, BREATH[step]); step = (step+1)%32; Timer::after(Duration::from_millis(50)).await; }
-                RadarLedState::Error => { pwm.set_duty(0, BREATH[step]); step = (step+1)%32; Timer::after(Duration::from_millis(8)).await; }
+                // Square-wave blink: 200ms ON / 200ms OFF (active-low: 0=ON, TOP=OFF).
+                RadarLedState::Error => { pwm.set_duty(0, if step < 4 { 0 } else { TOP }); step = (step+1)%8; Timer::after(Duration::from_millis(50)).await; }
             }
         }
     }

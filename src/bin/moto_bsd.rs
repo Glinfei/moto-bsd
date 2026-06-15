@@ -36,7 +36,7 @@ use moto_bsd::ble::{BatteryServiceEvent, BSD_SERVICE_UUID, BsdServiceEvent, Serv
 use moto_bsd::bsd::{self, config};
 use moto_bsd::device;
 use moto_bsd::led::{self, LedMode};
-use moto_bsd::signals::{BATTERY_FULL, BSD_RESULT_CHANNEL, LED_MODE, RADAR_PHONE_OVERRIDE, RADAR_POWER_CMD, RADAR_RESET_SIGNAL};
+use moto_bsd::signals::{BATTERY_FULL, BSD_RESULT_CHANNEL, LED_MODE, RADAR_COMM_OK, RADAR_DISCONNECT, RADAR_PHONE_OVERRIDE, RADAR_POWER_CMD, RADAR_RESET_SIGNAL};
 use moto_bsd::radar::{self, radar_receiver_task};
 use static_cell::StaticCell;
 
@@ -64,12 +64,17 @@ async fn data_producer(
     saadc: &mut Saadc<'_, 1>,
 ) {
     let mut phone_override: Option<bool> = None;
-    let mut last_bsd_frame = embassy_time::Instant::now();
+    let mut radar_comm_ok = false;
+    let mut last_radar_active = false;
+    let mut tick: u8 = 0;
 
     loop {
         if let Some(ov) = RADAR_PHONE_OVERRIDE.try_take() {
             phone_override = ov;
-            RADAR_PHONE_OVERRIDE.signal(ov);
+        }
+        // Radar task reports comm confirmed on first UART data.
+        if let Some(ok) = RADAR_COMM_OK.try_take() {
+            radar_comm_ok = ok;
         }
 
         match select(
@@ -77,14 +82,18 @@ async fn data_producer(
             Timer::after(Duration::from_millis(config::DEVICE_STATUS_INTERVAL_MS)),
         ).await {
             Either::Left((result, _timer)) => {
-                last_bsd_frame = embassy_time::Instant::now();
                 send_bsd_notifications(server, conn, &result);
             }
             Either::Right((_, _chan)) => {
-                let radar_active = update_radar_power(phone_override, server);
-                let elapsed = embassy_time::Instant::now().duration_since(last_bsd_frame).as_millis();
-                let radar_comm_ok = elapsed < config::RADAR_TIMEOUT_MS as u64;
-                update_device_status(saadc, server, conn, radar_active, radar_comm_ok).await;
+                let radar_active = phone_override.unwrap_or(true);
+                // Only write BLE characteristic when value changes.
+                if radar_active != last_radar_active {
+                    let _ = server.bsd.radar_power_set(&(radar_active as u8));
+                    last_radar_active = radar_active;
+                }
+                // Log battery critical at most every ~60 s (12 ticks × 5 s).
+                tick = tick.wrapping_add(1);
+                update_device_status(saadc, server, conn, radar_active, radar_comm_ok, tick % 12 == 0).await;
             }
         }
     }
@@ -106,20 +115,15 @@ fn send_bsd_notifications(server: &Server, conn: &Connection, result: &bsd::BsdA
     }
 }
 
-fn update_radar_power(phone_override: Option<bool>, server: &Server) -> bool {
-    let active = phone_override.unwrap_or(true); // default ON, only phone can turn off
-    let _ = server.bsd.radar_power_set(&(active as u8));
-    active
-}
-
 async fn update_device_status(
     saadc: &mut Saadc<'_, 1>,
     server: &Server,
     conn: &Connection,
     radar_active: bool,
     radar_comm_ok: bool,
+    log_battery: bool,
 ) {
-    let status = device::build_device_status(saadc, radar_active, radar_comm_ok).await;
+    let status = device::build_device_status(saadc, radar_active, radar_comm_ok, log_battery).await;
     let full = device::is_usb_connected() && status.batt_pct >= 100;
     BATTERY_FULL.signal(full);
     let _ = server.bas.battery_level_set(&status.batt_pct);
@@ -282,7 +286,7 @@ async fn main(spawner: Spawner) {
         }
 
         // BLE disconnected: keep radar alive for fast reconnect.
-        RADAR_RESET_SIGNAL.signal(()); // notify radar task
+        RADAR_DISCONNECT.signal(()); // notify radar task
         info!("Disconnected — re-advertising...");
     }
 }

@@ -44,8 +44,8 @@ pub struct DeviceStatus {
     /// Temperature in decidegrees Celsius (e.g., 255 = 25.5°C).
     pub temp_decideg: i16,
     /// Flags — hi nibble = radar, lo nibble = system:
-    ///   bit4: radar powered (P0.13=HIGH)
-    ///   bit5: radar comm error (no BSD frames)
+    ///   bit4: radar powered (logical; P0.13 controlled by power task)
+    ///   bit5: radar comm error (no UART data confirmed)
     ///   bit0: USB charging
     ///   bit1: battery not detected (floating pin)
     ///   others reserved
@@ -128,10 +128,12 @@ pub fn read_temperature() -> i16 {
 // ─── Battery Status Builder ──────────────────────────────────────────
 
 /// Build complete device status, combining all sensors.
+/// `log_battery` should be true periodically (e.g. once per minute) to avoid log spam.
 pub async fn build_device_status(
     saadc: &mut Saadc<'_, 1>,
     radar_powered: bool,
     radar_comm_ok: bool,
+    log_battery: bool,
 ) -> DeviceStatus {
     let batt_mv = read_battery_mv(saadc).await;
     let batt_pct = lipo_voltage_to_pct(batt_mv);
@@ -152,8 +154,8 @@ pub async fn build_device_status(
     if batt_mv < 100 {
         flags |= 0x02; // bit1: battery not detected
     }
-    if batt_mv <= LIPO_EMPTY_MV as u16 && batt_mv > 100 {
-        // Only fire if a battery is actually present (>100mV rules out floating pin).
+    if batt_mv <= LIPO_EMPTY_MV as u16 && batt_mv > 100 && log_battery {
+        // Only log periodically to avoid spamming RTT output.
         SystemError::BatteryCritical { batt_mv }.log();
     }
 

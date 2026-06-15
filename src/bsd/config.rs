@@ -25,8 +25,5 @@ pub const FAST_APPROACHING_MS: i8 = 5;
 /// Minimum consecutive detections before triggering an alert (debounce).
 pub const MIN_CONSECUTIVE_DETECTIONS: u8 = 2;
 
-/// Radar timeout: if no valid frame received for this many ms, consider radar offline.
-pub const RADAR_TIMEOUT_MS: u64 = 5000;
-
 /// Device status update interval in ms.
 pub const DEVICE_STATUS_INTERVAL_MS: u64 = 5000;
