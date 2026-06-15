@@ -3,7 +3,7 @@
 pub mod frame;
 pub mod types;
 
-use crate::bsd::BsdContext;
+use crate::bsd::{AlertLevel, BsdContext};
 use crate::error::{LogError, SystemError};
 use crate::led::RadarLedState;
 use self::frame::FrameParser;
@@ -22,6 +22,9 @@ use crate::signals::{
 
 enum State { WaitReset, Init, Read, WaitingReconnect }
 enum ReadPhase { Normal, Idle }
+
+/// How long an alert stays active after the last target leaves (ms).
+const ALERT_HOLD_MS: u64 = 3000;
 
 // ── Main task ───────────────────────────────────────────────────────
 
@@ -46,6 +49,11 @@ struct Context {
     parser: FrameParser,
     bsd_ctx: BsdContext,
     first_frame: bool,
+    // Alert hold: keep alert active for ALERT_HOLD_MS after last target leaves.
+    left_level: AlertLevel,
+    left_seen: Option<Instant>,
+    right_level: AlertLevel,
+    right_seen: Option<Instant>,
 }
 
 impl Context {
@@ -56,6 +64,10 @@ impl Context {
             parser: FrameParser::new(),
             bsd_ctx: BsdContext::new(),
             first_frame: true,
+            left_level: AlertLevel::NoAlert,
+            left_seen: None,
+            right_level: AlertLevel::NoAlert,
+            right_seen: None,
         }
     }
 
@@ -155,7 +167,11 @@ impl Context {
                         }
                         if f.typ == types::report_type::BSD {
                             if let Some(d) = f.decode_bsd() {
-                                let r = self.bsd_ctx.resolve_alert(&d);
+                                let mut r = self.bsd_ctx.resolve_alert(&d);
+                                let now = Instant::now();
+                                // Apply 3 s hold so alerts don't flicker off.
+                                hold_alert(&mut r.left_level, &mut self.left_level, &mut self.left_seen, now);
+                                hold_alert(&mut r.right_level, &mut self.right_level, &mut self.right_seen, now);
                                 if BSD_RESULT_CHANNEL.try_send(r).is_err() {
                                     SystemError::ChannelFull.log();
                                 }
@@ -259,6 +275,22 @@ async fn query_version(
         }
     }
     None
+}
+
+/// Alert hold: if current frame shows NoAlert but a previous alert is still
+/// within the hold window, keep the previous level.
+fn hold_alert(cur: &mut AlertLevel, held: &mut AlertLevel, seen: &mut Option<Instant>, now: Instant) {
+    if *cur != AlertLevel::NoAlert {
+        *held = *cur;
+        *seen = Some(now);
+    } else if let Some(t) = *seen {
+        if now.duration_since(t).as_millis() < ALERT_HOLD_MS as u64 {
+            *cur = *held;
+        } else {
+            *held = AlertLevel::NoAlert;
+            *seen = None;
+        }
+    }
 }
 
 pub fn build_command(cmd: u8, params: &[u8]) -> heapless::Vec<u8, 32> {

@@ -27,6 +27,7 @@ embassy-time = { version = "0.4.0", features = ["defmt", "defmt-timestamp-uptime
 embassy-nrf = { version = "0.3.0", features = ["defmt", "gpiote", "time-driver-rtc1", "nfc-pins-as-gpio"] }
 embassy-sync = { version = "0.6.0", features = ["defmt"] }
 embedded-io-async = "0.6.1"
+cortex-m = "0.7"
 cortex-m-rt = "0.7.3"
 defmt = "1"
 defmt-rtt = "1"

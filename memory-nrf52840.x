@@ -1,7 +1,7 @@
 MEMORY
 {
   /* NOTE 1 K = 1 KiBi = 1024 bytes */
-  /* NRF52840 with Softdevice S140 7.3.0 */
-  FLASH : ORIGIN = 0x00000000 + 156K, LENGTH = 1024K - 156K
+  /* NRF52840 with Softdevice S140 7.3.0 + Adafruit bootloader (48K at end) */
+  FLASH : ORIGIN = 0x00000000 + 156K, LENGTH = 1024K - 156K - 48K
   RAM : ORIGIN = 0x20002ce0, LENGTH = 256K - 12K
 }

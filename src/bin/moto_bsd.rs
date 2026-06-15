@@ -191,10 +191,24 @@ async fn main(spawner: Spawner) {
 
     let sd = Softdevice::enable(&sd_config);
     let server = unwrap!(Server::new(sd));
-    // Set firmware revision string (standard DIS characteristic).
-    let mut fw: heapless::String<8> = heapless::String::new();
-    let _ = fw.push_str("0.1.0");
-    let _ = server.dis.firmware_revision_set(&fw);
+    // Device Information Service — env overrides in .cargo/config.toml.
+    const PN: &str = match option_env!("MOTO_BSD_PN") { Some(v) => v, None => "MS60-3015S80M4" };
+    const SN: &str = match option_env!("MOTO_BSD_SN") { Some(v) => v, None => "00000001" };
+    const HW: &str = match option_env!("MOTO_BSD_HW_VER") { Some(v) => v, None => "1.0.0" };
+    const SW: &str = match option_env!("MOTO_BSD_SW_VER") { Some(v) => v, None => "1.1.0" };
+
+    macro_rules! set_str {
+        ($method:ident, $val:expr, $n:literal) => {
+            let mut s: heapless::String<$n> = heapless::String::new();
+            let _ = s.push_str($val);
+            let _ = server.dis.$method(&s);
+        };
+    }
+    set_str!(manufacturer_name_set, "MotoBSD", 16);
+    set_str!(model_number_set, PN, 16);
+    set_str!(serial_number_set, SN, 16);
+    set_str!(hardware_revision_set, HW, 8);
+    set_str!(firmware_revision_set, SW, 8);
 
     // --- Spawn persistent tasks ---
     unwrap!(spawner.spawn(softdevice_task(sd)));
@@ -207,7 +221,9 @@ async fn main(spawner: Spawner) {
         let batt_mv = device::read_battery_mv(&mut saadc).await;
         let batt_pct = device::lipo_voltage_to_pct(batt_mv);
         let usb = device::is_usb_connected();
-        info!("Self-check: batt={=u16}mV {=u8}pct USB={=bool} temp={=i16} FW=0.1.0",
+        info!("Self-check: PN={=str} SN={=str} HW={=str} SW={=str}",
+            PN, SN, HW, SW);
+        info!("Self-check: batt={=u16}mV {=u8}pct USB={=bool} temp={=i16}",
             batt_mv, batt_pct, usb, device::read_temperature());
     }
 
@@ -261,6 +277,16 @@ async fn main(spawner: Spawner) {
                         RADAR_RESET_SIGNAL.signal(());
                     } else {
                         RADAR_LED_STATE.signal(RadarLedState::Off);
+                    }
+                }
+                BsdServiceEvent::DfuTriggerWrite(val) => {
+                    if val == 0x01 {
+                        info!("DFU trigger — OTA reset to bootloader");
+                        cortex_m::interrupt::free(|_| {
+                            // 0xA8 = DFU_MAGIC_OTA_RESET: single reset into BLE DFU mode.
+                            unsafe { core::ptr::write_volatile(0x4000_051C as *mut u32, 0xA8); }
+                            cortex_m::peripheral::SCB::sys_reset();
+                        });
                     }
                 }
                 BsdServiceEvent::LedTestWrite(val) => {

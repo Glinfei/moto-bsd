@@ -13,7 +13,23 @@ pub const BSD_SERVICE_UUID: [u8; 16] = [
 
 #[nrf_softdevice::gatt_service(uuid = "180a")]
 pub struct DeviceInfoService {
-    /// Firmware revision string, e.g., "0.1.0".
+    /// Manufacturer name.
+    #[characteristic(uuid = "2a29", read)]
+    pub manufacturer_name: heapless::String<16>,
+
+    /// Model number (PN).
+    #[characteristic(uuid = "2a24", read)]
+    pub model_number: heapless::String<16>,
+
+    /// Serial number.
+    #[characteristic(uuid = "2a25", read)]
+    pub serial_number: heapless::String<16>,
+
+    /// Hardware revision.
+    #[characteristic(uuid = "2a27", read)]
+    pub hardware_revision: heapless::String<8>,
+
+    /// Firmware revision.
     #[characteristic(uuid = "2a26", read)]
     pub firmware_revision: heapless::String<8>,
 }
@@ -51,6 +67,10 @@ pub struct BsdService {
     #[cfg(feature = "debug")]
     #[characteristic(uuid = "b1d30006-9e3f-4b1e-8a3e-7f2b1c3d5e7f", read, write)]
     pub led_test: u8,
+
+    /// Write 0x01 to reset into DFU bootloader mode for OTA firmware update.
+    #[characteristic(uuid = "b1d30007-9e3f-4b1e-8a3e-7f2b1c3d5e7f", write)]
+    pub dfu_trigger: u8,
 }
 
 // ── Combined Server ─────────────────────────────────────────────────

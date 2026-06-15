@@ -13,6 +13,7 @@ target = "thumbv7em-none-eabihf" # Cortex-M4F and Cortex-M7F (with FPU)
 
 [env]
 DEFMT_LOG = "info"
-
-# Uncomment for trace-level logging during debug:
-# DEFMT_LOG = "trace"
+MOTO_BSD_PN = "MS60-3015S80M4"
+MOTO_BSD_SN = "00000001"
+MOTO_BSD_HW_VER = "1.0.0"
+MOTO_BSD_SW_VER = "1.1.0"
