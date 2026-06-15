@@ -5,22 +5,22 @@
 //!   - nRF52840 SAADC with VREF = 3.3V internal reference
 //!   - LiPo nominal voltage: 3.2V (empty) ~ 4.2V (full)
 
+use core::cell::Cell;
 use crate::error::{LogError, SystemError};
 use embassy_nrf::saadc::Saadc;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::blocking_mutex::Mutex;
 
 // ─── ProMicro nRF52840 Hardware Constants ───────────────────────────
 
-/// Voltage divider ratio: VBAT → divider → ADC pin.
-/// ProMicro uses a split: tune this based on your specific board revision.
-/// Common values: 2.0 (1:1 divider), 3.0 (2:1 divider).
-/// To calibrate: measure VBAT with multimeter, compare to reported value.
-const VOLTAGE_DIVIDER: f32 = 2.0;
+/// VDDHDIV5 divides VDDH (battery) by 5 internally.
+const VOLTAGE_DIVIDER: f32 = 5.0;
 
-/// SAADC reference voltage (internal VREF).
-const VREF_MV: u32 = 3300;
+/// SAADC full-scale in mV (internal 0.6 V ref, gain 1/6 → 3.6 V).
+const VREF_MV: u32 = 3600;
 
-/// SAADC 14-bit resolution (0..16383).
-const ADC_MAX: u32 = 0x3FFF;
+/// SAADC 12-bit resolution (0..4095) — matches default Config.
+const ADC_MAX: u32 = 0x0FFF;
 
 // ─── LiPo Battery Constants ──────────────────────────────────────────
 
@@ -45,7 +45,6 @@ pub struct DeviceStatus {
     pub temp_decideg: i16,
     /// Flags — hi nibble = radar, lo nibble = system:
     ///   bit4: radar powered (logical; P0.13 controlled by power task)
-    ///   bit5: radar comm error (no UART data confirmed)
     ///   bit0: USB charging
     ///   bit1: battery not detected (floating pin)
     ///   others reserved
@@ -66,19 +65,28 @@ impl DeviceStatus {
 
 // ─── Battery Reading ─────────────────────────────────────────────────
 
-/// Read battery voltage (mV) via SAADC on nice!nano VBAT pin (P0.31).
+/// Read battery voltage (mV) — oversampled + EMA filtered.
+///
+/// EMA with α = 0.1 smooths out single-reading noise; percentage only moves
+/// on sustained voltage changes (e.g. actual discharge).
 pub async fn read_battery_mv(saadc: &mut Saadc<'_, 1>) -> u16 {
+    // Oversample 8×.
+    let mut sum: u32 = 0;
     let mut buf = [0i16; 1];
-    saadc.sample(&mut buf).await;
-    let raw = buf[0];
-    if raw < 0 {
-        return 0; // Floating pin noise — no battery connected
+    for _ in 0..8 {
+        saadc.sample(&mut buf).await;
+        if buf[0] > 0 { sum += buf[0] as u32; }
     }
-    let adc_val = raw as u32;
-    // ADC voltage at pin = adc_val / ADC_MAX * VREF_MV
-    // Actual battery = ADC voltage × voltage divider
-    let batt_mv = (adc_val * VREF_MV * VOLTAGE_DIVIDER as u32) / ADC_MAX;
-    batt_mv as u16
+    let raw = ((sum / 8) * VREF_MV * VOLTAGE_DIVIDER as u32) / ADC_MAX;
+
+    // EMA filter: filtered = (old × 9 + raw) / 10
+    static EMA: Mutex<CriticalSectionRawMutex, Cell<u32>> = Mutex::new(Cell::new(0));
+    EMA.lock(|cell| {
+        let old = cell.get();
+        let new = if old == 0 { raw } else { (old * 9 + raw) / 10 };
+        cell.set(new);
+        new as u16
+    })
 }
 
 /// Convert LiPo voltage (mV) to percentage (0-100).
@@ -132,9 +140,9 @@ pub fn read_temperature() -> i16 {
 pub async fn build_device_status(
     saadc: &mut Saadc<'_, 1>,
     radar_powered: bool,
-    radar_comm_ok: bool,
     log_battery: bool,
 ) -> DeviceStatus {
+    let usb = is_usb_connected();
     let batt_mv = read_battery_mv(saadc).await;
     let batt_pct = lipo_voltage_to_pct(batt_mv);
     let temp_decideg = read_temperature();
@@ -144,18 +152,14 @@ pub async fn build_device_status(
     if radar_powered {
         flags |= 0x10; // bit4: radar powered
     }
-    if !radar_comm_ok {
-        flags |= 0x20; // bit5: radar comm error (inverted: error=1)
-    }
     // Lo nibble (bits 0-3): system status
-    if is_usb_connected() {
+    if usb {
         flags |= 0x01; // bit0: USB charging
     }
     if batt_mv < 100 {
         flags |= 0x02; // bit1: battery not detected
     }
     if batt_mv <= LIPO_EMPTY_MV as u16 && batt_mv > 100 && log_battery {
-        // Only log periodically to avoid spamming RTT output.
         SystemError::BatteryCritical { batt_mv }.log();
     }
 

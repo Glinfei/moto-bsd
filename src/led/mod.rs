@@ -4,7 +4,7 @@
 //! Radar task writes RADAR_LED_STATE. data_producer writes BATTERY_FULL.
 
 use defmt::info;
-use crate::signals::{RADAR_LED_STATE, BATTERY_FULL, LED_MODE};
+use crate::signals::{RADAR_LED_STATE, BATTERY_FULL, BATTERY_LOW, LED_MODE};
 use embassy_nrf::pwm::{Prescaler, SimplePwm};
 use embassy_time::{Duration, Timer};
 
@@ -33,6 +33,7 @@ pub async fn led_task(p: embassy_nrf::peripherals::P0_15, pw: embassy_nrf::perip
 
     let mut radar = RadarLedState::Off;
     let mut full = false;
+    let mut low = false;
     let mut step = 0usize;
     pwm.set_duty(0, TOP); // off
     pwm.enable();
@@ -52,6 +53,7 @@ pub async fn led_task(p: embassy_nrf::peripherals::P0_15, pw: embassy_nrf::perip
         // 2. Poll signals.
         if let Some(s) = RADAR_LED_STATE.try_take() { radar = s; step = 0; }
         if let Some(b) = BATTERY_FULL.try_take() { full = b; }
+        if let Some(b) = BATTERY_LOW.try_take() { low = b; }
         // 3. Act.
         if full && radar != RadarLedState::Off {
             pwm.set_duty(0, 0); // steady on
@@ -59,8 +61,10 @@ pub async fn led_task(p: embassy_nrf::peripherals::P0_15, pw: embassy_nrf::perip
         } else {
             match radar {
                 RadarLedState::Off => { pwm.set_duty(0, TOP); Timer::after(Duration::from_secs(1)).await; }
+                // Slow breathing (1.6 s cycle) vs fast breathing (0.8 s, battery low).
+                RadarLedState::Ok if low => { pwm.set_duty(0, BREATH[step]); step = (step+1)%32; Timer::after(Duration::from_millis(25)).await; }
                 RadarLedState::Ok => { pwm.set_duty(0, BREATH[step]); step = (step+1)%32; Timer::after(Duration::from_millis(50)).await; }
-                // Square-wave blink: 200ms ON / 200ms OFF (active-low: 0=ON, TOP=OFF).
+                // Square-wave blink: 200 ms ON / 200 ms OFF (active-low: 0=ON, TOP=OFF).
                 RadarLedState::Error => { pwm.set_duty(0, if step < 4 { 0 } else { TOP }); step = (step+1)%8; Timer::after(Duration::from_millis(50)).await; }
             }
         }

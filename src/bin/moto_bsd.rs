@@ -19,7 +19,7 @@ use embassy_nrf::bind_interrupts;
 use embassy_nrf::buffered_uarte::{self, BufferedUarte};
 use embassy_nrf::interrupt::{self, InterruptExt};
 use embassy_nrf::peripherals::{SAADC, UARTE0};
-use embassy_nrf::saadc::{self, AnyInput, Input, Saadc};
+use embassy_nrf::saadc::{self, Saadc, VddhDiv5Input};
 use embassy_nrf::uarte::{Baudrate, Config as UarteConfig, Parity};
 use embassy_nrf::{self as _};
 use embassy_time::{Duration, Timer};
@@ -35,8 +35,8 @@ use panic_probe as _;
 use moto_bsd::ble::{BatteryServiceEvent, BSD_SERVICE_UUID, BsdServiceEvent, Server, ServerEvent};
 use moto_bsd::bsd::{self, config};
 use moto_bsd::device;
-use moto_bsd::led::{self, LedMode};
-use moto_bsd::signals::{BATTERY_FULL, BSD_RESULT_CHANNEL, LED_MODE, RADAR_COMM_OK, RADAR_DISCONNECT, RADAR_PHONE_OVERRIDE, RADAR_POWER_CMD, RADAR_RESET_SIGNAL};
+use moto_bsd::led::{self, LedMode, RadarLedState};
+use moto_bsd::signals::{BATTERY_FULL, BATTERY_LOW, BSD_RESULT_CHANNEL, LED_MODE, RADAR_DISCONNECT, RADAR_LED_STATE, RADAR_PHONE_OVERRIDE, RADAR_POWER_CMD, RADAR_RESET_SIGNAL};
 use moto_bsd::radar::{self, radar_receiver_task};
 use static_cell::StaticCell;
 
@@ -45,9 +45,9 @@ bind_interrupts!(struct Irqs {
     UARTE0 => buffered_uarte::InterruptHandler<UARTE0>;
 });
 
-fn init_adc(adc_pin: AnyInput, adc: SAADC) -> Saadc<'static, 1> {
+fn init_adc(adc: SAADC) -> Saadc<'static, 1> {
     let config = saadc::Config::default();
-    let channel_cfg = saadc::ChannelConfig::single_ended(adc_pin.degrade_saadc());
+    let channel_cfg = saadc::ChannelConfig::single_ended(VddhDiv5Input);
     interrupt::SAADC.set_priority(interrupt::Priority::P3);
     saadc::Saadc::new(adc, Irqs, config, [channel_cfg])
 }
@@ -64,17 +64,12 @@ async fn data_producer(
     saadc: &mut Saadc<'_, 1>,
 ) {
     let mut phone_override: Option<bool> = None;
-    let mut radar_comm_ok = false;
     let mut last_radar_active = false;
     let mut tick: u8 = 0;
 
     loop {
         if let Some(ov) = RADAR_PHONE_OVERRIDE.try_take() {
             phone_override = ov;
-        }
-        // Radar task reports comm confirmed on first UART data.
-        if let Some(ok) = RADAR_COMM_OK.try_take() {
-            radar_comm_ok = ok;
         }
 
         match select(
@@ -86,14 +81,12 @@ async fn data_producer(
             }
             Either::Right((_, _chan)) => {
                 let radar_active = phone_override.unwrap_or(true);
-                // Only write BLE characteristic when value changes.
                 if radar_active != last_radar_active {
                     let _ = server.bsd.radar_power_set(&(radar_active as u8));
                     last_radar_active = radar_active;
                 }
-                // Log battery critical at most every ~60 s (12 ticks × 5 s).
                 tick = tick.wrapping_add(1);
-                update_device_status(saadc, server, conn, radar_active, radar_comm_ok, tick % 12 == 0).await;
+                update_device_status(saadc, server, conn, radar_active, tick % 12 == 0).await;
             }
         }
     }
@@ -120,12 +113,13 @@ async fn update_device_status(
     server: &Server,
     conn: &Connection,
     radar_active: bool,
-    radar_comm_ok: bool,
     log_battery: bool,
 ) {
-    let status = device::build_device_status(saadc, radar_active, radar_comm_ok, log_battery).await;
+    let status = device::build_device_status(saadc, radar_active, log_battery).await;
     let full = device::is_usb_connected() && status.batt_pct >= 100;
+    let low = status.batt_pct < 20;
     BATTERY_FULL.signal(full);
+    BATTERY_LOW.signal(low);
     let _ = server.bas.battery_level_set(&status.batt_pct);
     let _ = server.bas.battery_level_notify(conn, &status.batt_pct);
     let bytes = status.to_bytes();
@@ -161,9 +155,8 @@ async fn main(spawner: Spawner) {
         rx_buf, tx_buf,
     );
 
-    // --- SAADC init ---
-    let adc_pin = p.P0_04.degrade_saadc();
-    let mut saadc = init_adc(adc_pin, p.SAADC);
+    // --- SAADC init: VDDHDIV5 = battery voltage / 5 ---
+    let mut saadc = init_adc(p.SAADC);
     saadc.calibrate().await;
 
 
@@ -208,7 +201,15 @@ async fn main(spawner: Spawner) {
     unwrap!(spawner.spawn(radar_receiver_task(uart)));
     unwrap!(spawner.spawn(led::led_task(p.P0_15, p.PWM0)));
     unwrap!(spawner.spawn(radar::radar_power_task(p.P0_13)));
-    unwrap!(spawner.spawn(radar::radar_watchdog_task()));
+
+    // --- Self-check ---
+    {
+        let batt_mv = device::read_battery_mv(&mut saadc).await;
+        let batt_pct = device::lipo_voltage_to_pct(batt_mv);
+        let usb = device::is_usb_connected();
+        info!("Self-check: batt={=u16}mV {=u8}pct USB={=bool} temp={=i16} FW=0.1.0",
+            batt_mv, batt_pct, usb, device::read_temperature());
+    }
 
     // --- Advertising data ---
     static ADV_DATA: LegacyAdvertisementPayload = LegacyAdvertisementBuilder::new()
@@ -232,6 +233,7 @@ async fn main(spawner: Spawner) {
         // BLE connected: power ON radar and wake radar parser.
         // LED is controlled by radar state: Normal=breathing, Error=fast blink.
         RADAR_POWER_CMD.signal(true);
+        RADAR_DISCONNECT.reset(); // clear any stale disconnect
         RADAR_RESET_SIGNAL.signal(());
 
         let data_fut = data_producer(&server, &conn, &mut saadc);
@@ -254,10 +256,11 @@ async fn main(spawner: Spawner) {
                     info!("Phone set radar power: {}", on);
                     RADAR_POWER_CMD.signal(on);
                     RADAR_PHONE_OVERRIDE.signal(Some(on));
-                    // Immediately persist the value so read-back works.
                     let _ = server.bsd.radar_power_set(&val);
                     if on {
                         RADAR_RESET_SIGNAL.signal(());
+                    } else {
+                        RADAR_LED_STATE.signal(RadarLedState::Off);
                     }
                 }
                 BsdServiceEvent::LedTestWrite(val) => {
@@ -280,8 +283,8 @@ async fn main(spawner: Spawner) {
             pin_mut!(data_fut);
             pin_mut!(gatt_fut);
             match select(data_fut, gatt_fut).await {
-                Either::Left(_) => info!("Data producer stopped"),
                 Either::Right((err, _fut)) => info!("GATT disconnected: {:?}", err),
+                _ => {},
             };
         }
 

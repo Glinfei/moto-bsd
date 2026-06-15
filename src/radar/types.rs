@@ -36,6 +36,7 @@ pub mod report_type {
 pub mod cmd {
     pub const RADAR_ENABLE: u8 = 0xD1;
     pub const RADAR_STATE: u8 = 0xD0;
+    pub const SET_ULP_TIME: u8 = 0x90;  // non-low-power active time, max 255 s
     pub const GET_VERSION: u8 = 0xFE;
 }
 

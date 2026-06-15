@@ -1,4 +1,4 @@
-//! Radar module: AT6010 UART communication, init sequence, BSD frame parsing.
+//! Radar module: AT6010 UART communication, init, BSD frame parsing.
 
 pub mod frame;
 pub mod types;
@@ -15,14 +15,13 @@ use embedded_io_async::Write;
 
 use crate::signals::{
     BSD_RESULT_CHANNEL, RADAR_RESET_SIGNAL, RADAR_DISCONNECT,
-    RADAR_POWER_CMD, RADAR_POWER_STATE,
-    RADAR_ACTIVITY, RADAR_COMM_OK, RADAR_LED_STATE,
+    RADAR_POWER_CMD, RADAR_LED_STATE,
 };
 
 // ── State machine ───────────────────────────────────────────────────
 
 enum State { WaitReset, Init, Read, WaitingReconnect }
-enum ReadPhase { Normal, Idle, CommCheck }
+enum ReadPhase { Normal, Idle }
 
 // ── Main task ───────────────────────────────────────────────────────
 
@@ -47,7 +46,6 @@ struct Context {
     parser: FrameParser,
     bsd_ctx: BsdContext,
     first_frame: bool,
-    idle_cycles: u16,
 }
 
 impl Context {
@@ -58,7 +56,6 @@ impl Context {
             parser: FrameParser::new(),
             bsd_ctx: BsdContext::new(),
             first_frame: true,
-            idle_cycles: 0,
         }
     }
 
@@ -76,7 +73,6 @@ impl Context {
     // ── Init ────────────────────────────────────────────────────────
 
     async fn run_init(mut self) -> Self {
-        RADAR_COMM_OK.signal(false);
         info!("Radar: waiting for boot (2s)...");
         Timer::after(Duration::from_secs(2)).await;
 
@@ -97,8 +93,7 @@ impl Context {
         info!("Radar: sending enable command");
         let cmd = build_command(types::cmd::RADAR_ENABLE, &[0x01]);
         if self.uart.write_all(&cmd).await.is_err() {
-            info!("Radar: enable FAILED — comm error!");
-            RADAR_COMM_OK.signal(false);
+            info!("Radar: enable FAILED");
             RADAR_LED_STATE.signal(RadarLedState::Error);
         } else {
             info!("Radar: enable sent OK");
@@ -106,9 +101,16 @@ impl Context {
         }
         Timer::after(Duration::from_millis(500)).await;
 
+        // Query radar version.
+        let ver = query_version(&mut self.uart).await;
+        match ver {
+            Some((sw, hw)) => info!("Radar: SW v{}.{}.{} HW v{}.{}",
+                sw.0, sw.1, sw.2, hw.0, hw.1),
+            None => info!("Radar: version query failed"),
+        }
+
         self.parser.reset();
         self.first_frame = true;
-        self.idle_cycles = 0;
         info!("Radar: init complete, entering monitor mode");
         self.state = State::Read;
         self
@@ -137,7 +139,6 @@ impl Context {
             phase = match phase {
                 ReadPhase::Normal => self.read_normal().await,
                 ReadPhase::Idle => self.read_idle().await,
-                ReadPhase::CommCheck => self.read_comm_check().await,
             };
         }
     }
@@ -146,13 +147,10 @@ impl Context {
         match with_timeout(Duration::from_millis(1000), self.uart.fill_buf()).await {
             Ok(Ok(buf)) if !buf.is_empty() => {
                 let n = buf.len();
-                let mut had_frame = false;
                 for &b in buf {
                     if let Some(f) = self.parser.feed(b) {
-                        had_frame = true;
                         if self.first_frame {
-                            info!("Radar: frame type {} received, communication OK", f.typ);
-                            RADAR_COMM_OK.signal(true);
+                            info!("Radar: first frame received (type {}), communication OK", f.typ);
                             self.first_frame = false;
                         }
                         if f.typ == types::report_type::BSD {
@@ -166,23 +164,9 @@ impl Context {
                     }
                 }
                 self.uart.consume(n);
-                if had_frame {
-                    self.idle_cycles = 0;
-                    RADAR_ACTIVITY.signal(());
-                    // If we were in error state, a valid frame clears it.
-                    RADAR_LED_STATE.signal(RadarLedState::Ok);
-                }
                 ReadPhase::Normal
             }
-            Ok(Err(e)) => {
-                defmt::warn!("Radar: UART error: {:?}", e);
-                self.idle_cycles = self.idle_cycles.saturating_add(1);
-                if self.idle_cycles >= 30 { ReadPhase::CommCheck } else { ReadPhase::Idle }
-            }
-            _ => {
-                self.idle_cycles = self.idle_cycles.saturating_add(1);
-                if self.idle_cycles >= 30 { ReadPhase::CommCheck } else { ReadPhase::Idle }
-            }
+            _ => ReadPhase::Idle,
         }
     }
 
@@ -191,91 +175,28 @@ impl Context {
         ReadPhase::Normal
     }
 
-    /// Send D0 state query. While waiting for the response, all incoming
-    /// bytes are still fed to the frame parser so BSD frames are not lost.
-    async fn read_comm_check(&mut self) -> ReadPhase {
-        info!("Radar: no frames for {} cycles, sending D0 query", self.idle_cycles);
-        let cmd_frame = build_command(types::cmd::RADAR_STATE, &[]);
-        if self.uart.write_all(&cmd_frame).await.is_err() {
-            info!("Radar: D0 send failed");
-            RADAR_LED_STATE.signal(RadarLedState::Error);
-            self.idle_cycles = 0;
-            return ReadPhase::Idle;
-        }
-
-        // Wait up to 2 s for a 0x59 response, parsing 0x5A frames in parallel.
-        let mut st: u8 = 0; // 0=wait 0x59, 1=check cmd, 2=read len, 3=count body
-        let mut rlen: u8 = 0;
-        let mut rpos: u8 = 0;
-        let d = Instant::now();
-        while Instant::now().duration_since(d).as_millis() < 2000 {
-            match with_timeout(Duration::from_millis(200), self.uart.fill_buf()).await {
-                Ok(Ok(buf)) if !buf.is_empty() => {
-                    let n = buf.len();
-                    for &b in buf {
-                        // Feed every byte to the 0x5A parser — don't drop frames.
-                        if let Some(f) = self.parser.feed(b) {
-                            self.idle_cycles = 0;
-                            RADAR_ACTIVITY.signal(());
-                            if self.first_frame {
-                                info!("Radar: frame type {} received, communication OK", f.typ);
-                                RADAR_COMM_OK.signal(true);
-                                self.first_frame = false;
-                            }
-                            if f.typ == types::report_type::BSD {
-                                if let Some(d) = f.decode_bsd() {
-                                    let r = self.bsd_ctx.resolve_alert(&d);
-                                    if BSD_RESULT_CHANNEL.try_send(r).is_err() {
-                                        SystemError::ChannelFull.log();
-                                    }
-                                }
-                            }
-                        }
-                        // Simultaneously scan for 0x59 response.
-                        match st {
-                            0 => if b == 0x59 { st = 1; }
-                            1 => { if b == types::cmd::RADAR_STATE { st = 2; } else { st = 0; } }
-                            2 => { rlen = b; rpos = 0; st = 3; }
-                            3 => { rpos += 1; if rpos >= rlen + 2 { st = 4; } }
-                            _ => {}
-                        }
-                    }
-                    self.uart.consume(n);
-                    if st == 4 {
-                        info!("Radar: D0 response OK, communication restored");
-                        self.idle_cycles = 0;
-                        RADAR_LED_STATE.signal(RadarLedState::Ok);
-                        return ReadPhase::Normal;
-                    }
-                }
-                _ => continue,
-            }
-        }
-
-        info!("Radar: D0 no response — communication error");
-        RADAR_LED_STATE.signal(RadarLedState::Error);
-        self.idle_cycles = 0;
-        ReadPhase::Idle
-    }
-
     // ── WaitingReconnect ─────────────────────────────────────────────
 
     async fn run_waiting_reconnect(mut self) -> Self {
         self.drain().await;
-        match with_timeout(Duration::from_secs(30), RADAR_RESET_SIGNAL.wait()).await {
-            Ok(()) => {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if RADAR_RESET_SIGNAL.signaled() {
+                RADAR_RESET_SIGNAL.try_take();
                 info!("Radar: reconnected within 30s, resuming monitor");
                 RADAR_LED_STATE.signal(RadarLedState::Ok);
                 self.state = State::Read;
+                return self;
             }
-            Err(_) => {
+            if Instant::now() >= deadline {
                 info!("Radar: no reconnect, powering off");
                 RADAR_POWER_CMD.signal(false);
                 RADAR_LED_STATE.signal(RadarLedState::Off);
                 self.state = State::WaitReset;
+                return self;
             }
+            Timer::after(Duration::from_millis(500)).await;
         }
-        self
     }
 
     // ── Drain ───────────────────────────────────────────────────────
@@ -285,43 +206,6 @@ impl Context {
             let n = b.len();
             if n == 0 { break; }
             self.uart.consume(n);
-        }
-    }
-}
-
-// ── Watchdog task ───────────────────────────────────────────────────
-//
-// Pure inactivity timer.  Does NOT control LED — CommCheck is the sole
-// communication-fault detector.  Watchdog only power-cycles the radar
-// after prolonged silence that CommCheck also couldn't resolve.
-
-#[embassy_executor::task]
-pub async fn radar_watchdog_task() {
-    let mut silence: u16 = 0;
-    let mut radar_on = false;
-
-    loop {
-        Timer::after(Duration::from_secs(5)).await;
-
-        if let Some(on) = RADAR_POWER_STATE.try_take() {
-            radar_on = on;
-            if on { silence = 0; }
-        }
-        if !radar_on { continue; }
-
-        if RADAR_ACTIVITY.try_take().is_some() {
-            silence = 0;
-        } else {
-            silence += 1;
-            if silence >= 36 {
-                // 3 minutes of total silence → restart.
-                info!("Radar: {} s no activity → restarting", silence * 5);
-                RADAR_POWER_CMD.signal(false);
-                Timer::after(Duration::from_secs(1)).await;
-                RADAR_POWER_CMD.signal(true);
-                RADAR_RESET_SIGNAL.signal(());
-                silence = 0;
-            }
         }
     }
 }
@@ -340,12 +224,42 @@ pub async fn radar_power_task(pin: embassy_nrf::peripherals::P0_13) {
         if on != state {
             state = on;
             if on { p.set_high(); } else { p.set_low(); }
-            RADAR_POWER_STATE.signal(state);
         }
     }
 }
 
 // ── Command builder ─────────────────────────────────────────────────
+
+/// Send version query (0xFE) and return (sw_ver, hw_ver) tuples.
+async fn query_version(
+    uart: &mut BufferedUarte<'static, UARTE0, TIMER1>,
+) -> Option<((u8, u8, u8), (u8, u8))> {
+    let cmd = build_command(types::cmd::GET_VERSION, &[]);
+    if uart.write_all(&cmd).await.is_err() {
+        return None;
+    }
+    let mut acc: heapless::Vec<u8, 32> = heapless::Vec::new();
+    let d = Instant::now();
+    while Instant::now().duration_since(d).as_millis() < 2000 {
+        match with_timeout(Duration::from_millis(200), uart.fill_buf()).await {
+            Ok(Ok(b)) => {
+                for &x in b { let _ = acc.push(x); }
+                let n = b.len();
+                if n > 0 { uart.consume(n); }
+                // Response: 59 FE 08 <sw_major> <sw_minor> <sw_rev> <cust_major> <cust_minor> <hw_major> <hw_minor> <reserved> <chk_lo> <chk_hi>
+                for i in 0..acc.len().saturating_sub(10) {
+                    if acc[i] == 0x59 && acc[i + 1] == 0xFE && acc[i + 2] == 0x08 {
+                        let sw = (acc[i + 3], acc[i + 4], acc[i + 5]);
+                        let hw = (acc[i + 7], acc[i + 8]);
+                        return Some((sw, hw));
+                    }
+                }
+            }
+            _ => continue,
+        }
+    }
+    None
+}
 
 pub fn build_command(cmd: u8, params: &[u8]) -> heapless::Vec<u8, 32> {
     let mut v: heapless::Vec<u8, 32> = heapless::Vec::new();
