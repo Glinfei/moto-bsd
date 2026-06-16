@@ -71,6 +71,10 @@ pub struct BsdService {
     /// Write 0x01 to reset into DFU bootloader mode for OTA firmware update.
     #[characteristic(uuid = "b1d30007-9e3f-4b1e-8a3e-7f2b1c3d5e7f", write)]
     pub dfu_trigger: u8,
+
+    /// Write any value to reset MCU (full system reset, back to application).
+    #[characteristic(uuid = "b1d30008-9e3f-4b1e-8a3e-7f2b1c3d5e7f", write)]
+    pub system_reset: u8,
 }
 
 // ── Combined Server ─────────────────────────────────────────────────

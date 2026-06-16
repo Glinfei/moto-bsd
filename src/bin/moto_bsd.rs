@@ -37,12 +37,30 @@ use moto_bsd::bsd::{self, config};
 use moto_bsd::device;
 use moto_bsd::led::{self, LedMode, RadarLedState};
 use moto_bsd::signals::{BATTERY_FULL, BATTERY_LOW, BSD_RESULT_CHANNEL, LED_MODE, RADAR_DISCONNECT, RADAR_LED_STATE, RADAR_PHONE_OVERRIDE, RADAR_POWER_CMD, RADAR_RESET_SIGNAL};
+#[cfg(feature = "debug")]
+use moto_bsd::signals::USB_LOG_CHANNEL;
 use moto_bsd::radar::{self, radar_receiver_task};
+use moto_bsd::usb_log;
 use static_cell::StaticCell;
+
+#[cfg(feature = "debug")]
+use {
+    embassy_futures::join::join,
+    embassy_nrf::{
+        peripherals::USBD,
+        usb::{self, Driver, vbus_detect::SoftwareVbusDetect},
+    },
+    embassy_usb::{
+        class::cdc_acm::{CdcAcmClass, State},
+        Builder, Config as UsbConfig,
+    },
+};
 
 bind_interrupts!(struct Irqs {
     SAADC => saadc::InterruptHandler;
     UARTE0 => buffered_uarte::InterruptHandler<UARTE0>;
+    #[cfg(feature = "debug")]
+    USBD => usb::InterruptHandler<embassy_nrf::peripherals::USBD>;
 });
 
 fn init_adc(adc: SAADC) -> Saadc<'static, 1> {
@@ -54,7 +72,81 @@ fn init_adc(adc: SAADC) -> Saadc<'static, 1> {
 
 #[embassy_executor::task]
 async fn softdevice_task(sd: &'static Softdevice) -> ! {
+    #[cfg(feature = "debug")]
+    {
+        sd.run_with_callback(|evt| {
+            // SAFETY: VBUS_PTR is stored in main before this task is ever polled.
+            let vbus = unsafe { &*VBUS_PTR };
+            match evt {
+                nrf_softdevice::SocEvent::PowerUsbDetected => vbus.detected(true),
+                nrf_softdevice::SocEvent::PowerUsbRemoved => vbus.detected(false),
+                nrf_softdevice::SocEvent::PowerUsbPowerReady => vbus.ready(),
+                _ => {}
+            }
+        }).await
+    }
+    #[cfg(not(feature = "debug"))]
     sd.run().await
+}
+
+#[cfg(feature = "debug")]
+static VBUS_STORAGE: StaticCell<SoftwareVbusDetect> = StaticCell::new();
+#[cfg(feature = "debug")]
+static mut VBUS_PTR: *const SoftwareVbusDetect = core::ptr::null();
+
+#[cfg(feature = "debug")]
+#[embassy_executor::task]
+async fn usb_serial_task(driver: Driver<'static, USBD, &'static SoftwareVbusDetect>) {
+    let mut config = UsbConfig::new(0xc0de, 0xcafe);
+    config.manufacturer = Some("MotoBSD");
+    config.product = Some("USB Serial");
+    config.max_power = 100;
+    config.max_packet_size_0 = 64;
+
+    static CONFIG_DESC: StaticCell<[u8; 256]> = StaticCell::new();
+    static BOS_DESC: StaticCell<[u8; 256]> = StaticCell::new();
+    static MSOS_DESC: StaticCell<[u8; 256]> = StaticCell::new();
+    static CONTROL_BUF: StaticCell<[u8; 64]> = StaticCell::new();
+
+    let mut state = State::new();
+    let mut builder = Builder::new(
+        driver, config,
+        CONFIG_DESC.init([0; 256]),
+        BOS_DESC.init([0; 256]),
+        MSOS_DESC.init([0; 256]),
+        CONTROL_BUF.init([0; 64]),
+    );
+    let mut class = CdcAcmClass::new(&mut builder, &mut state, 64);
+    let mut usb = builder.build();
+
+    let usb_fut = usb.run();
+    let io_fut = async {
+        let mut buf = [0u8; 64];
+        loop {
+            class.wait_connection().await;
+            info!("USB serial connected");
+            match class.write_packet(b"MotoBSD USB Serial ready\r\n").await {
+                Ok(()) => info!("USB: welcome sent OK"),
+                Err(e) => info!("USB: welcome failed: {:?}", e),
+            }
+            loop {
+                while let Ok(msg) = USB_LOG_CHANNEL.try_receive() {
+                    for chunk in msg.as_bytes().chunks(64) {
+                        let _ = class.write_packet(chunk).await;
+                    }
+                }
+                match embassy_time::with_timeout(
+                    embassy_time::Duration::from_millis(200),
+                    class.read_packet(&mut buf),
+                ).await {
+                    Ok(Ok(n)) => { let _ = class.write_packet(&buf[..n]).await; }
+                    _ => {}
+                }
+                embassy_time::Timer::after(embassy_time::Duration::from_millis(10)).await;
+            }
+        }
+    };
+    join(usb_fut, io_fut).await;
 }
 
 /// Runs during BLE connection: BSD notifications + device status + power control.
@@ -105,6 +197,11 @@ fn send_bsd_notifications(server: &Server, conn: &Connection, result: &bsd::BsdA
             result.left_level as u8,
             result.right_level as u8,
         );
+        usb_log!(INFO, "BSD: {} obj(s), left={}, right={}",
+            result.alerting_objects.len(),
+            result.left_level as u8,
+            result.right_level as u8,
+        );
     }
 }
 
@@ -122,6 +219,9 @@ async fn update_device_status(
     BATTERY_LOW.signal(low);
     let _ = server.bas.battery_level_set(&status.batt_pct);
     let _ = server.bas.battery_level_notify(conn, &status.batt_pct);
+    if log_battery {
+        usb_log!(INFO, "Status: {}mV {}% flags=0x{:02x}", status.batt_mv, status.batt_pct, status.flags);
+    }
     let bytes = status.to_bytes();
     let _ = server.bsd.device_status_set(&bytes);
     let _ = server.bsd.device_status_notify(conn, &bytes);
@@ -130,6 +230,7 @@ async fn update_device_status(
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
     info!("Moto-BSD firmware starting...");
+    usb_log!(INFO, "Moto-BSD v{} starting", SW);
 
     let mut cfg = embassy_nrf::config::Config::default();
     cfg.gpiote_interrupt_priority = interrupt::Priority::P2;
@@ -210,11 +311,26 @@ async fn main(spawner: Spawner) {
     set_str!(hardware_revision_set, HW, 8);
     set_str!(firmware_revision_set, SW, 8);
 
+    // --- Init VBUS detect (before spawn — softdevice callback depends on it) ---
+    #[cfg(feature = "debug")]
+    let vbus: &'static SoftwareVbusDetect = {
+        let v = VBUS_STORAGE.init(SoftwareVbusDetect::new(true, true));
+        unsafe { VBUS_PTR = v; }
+        &*v
+    };
+
     // --- Spawn persistent tasks ---
     unwrap!(spawner.spawn(softdevice_task(sd)));
     unwrap!(spawner.spawn(radar_receiver_task(uart)));
     unwrap!(spawner.spawn(led::led_task(p.P0_15, p.PWM0)));
     unwrap!(spawner.spawn(radar::radar_power_task(p.P0_13)));
+
+    #[cfg(feature = "debug")]
+    {
+        interrupt::USBD.set_priority(interrupt::Priority::P3);
+        let driver = Driver::new(p.USBD, Irqs, vbus);
+        unwrap!(spawner.spawn(usb_serial_task(driver)));
+    }
 
     // --- Self-check ---
     {
@@ -225,6 +341,7 @@ async fn main(spawner: Spawner) {
             PN, SN, HW, SW);
         info!("Self-check: batt={=u16}mV {=u8}pct USB={=bool} temp={=i16}",
             batt_mv, batt_pct, usb, device::read_temperature());
+        usb_log!(INFO, "Self-check: {}mV {}% USB={} sw={}", batt_mv, batt_pct, usb, SW);
     }
 
     // --- Advertising data ---
@@ -245,6 +362,7 @@ async fn main(spawner: Spawner) {
         info!("Waiting for connection...");
         let conn = unwrap!(peripheral::advertise_connectable(sd, adv, &peripheral::Config::default()).await);
         info!("Connected — radar ON");
+        usb_log!(INFO, "Connected");
 
         // BLE connected: power ON radar and wake radar parser.
         // LED is controlled by radar state: Normal=breathing, Error=fast blink.
@@ -270,6 +388,7 @@ async fn main(spawner: Spawner) {
                 BsdServiceEvent::RadarPowerWrite(val) => {
                     let on = val != 0;
                     info!("Phone set radar power: {}", on);
+                    usb_log!(INFO, "Phone: radar power={}", on);
                     RADAR_POWER_CMD.signal(on);
                     RADAR_PHONE_OVERRIDE.signal(Some(on));
                     let _ = server.bsd.radar_power_set(&val);
@@ -282,12 +401,18 @@ async fn main(spawner: Spawner) {
                 BsdServiceEvent::DfuTriggerWrite(val) => {
                     if val == 0x01 {
                         info!("DFU trigger — OTA reset to bootloader");
+                        usb_log!(INFO, "Phone: DFU triggered — rebooting");
                         cortex_m::interrupt::free(|_| {
                             // 0xA8 = DFU_MAGIC_OTA_RESET: single reset into BLE DFU mode.
                             unsafe { core::ptr::write_volatile(0x4000_051C as *mut u32, 0xA8); }
                             cortex_m::peripheral::SCB::sys_reset();
                         });
                     }
+                }
+                BsdServiceEvent::SystemResetWrite(_) => {
+                    info!("System reset — phone triggered full reboot");
+                    usb_log!(INFO, "Phone: system reset — rebooting");
+                    cortex_m::peripheral::SCB::sys_reset();
                 }
                 BsdServiceEvent::LedTestWrite(val) => {
                     if cfg!(feature = "debug") {
@@ -309,12 +434,16 @@ async fn main(spawner: Spawner) {
             pin_mut!(data_fut);
             pin_mut!(gatt_fut);
             match select(data_fut, gatt_fut).await {
-                Either::Right((err, _fut)) => info!("GATT disconnected: {:?}", err),
+                Either::Right((err, _fut)) => {
+                    info!("GATT disconnected: {:?}", err);
+                    usb_log!(INFO, "GATT disconnected: {:?}", err);
+                }
                 _ => {},
             };
         }
 
         // BLE disconnected: keep radar alive for fast reconnect.
+        usb_log!(INFO, "Disconnected");
         RADAR_DISCONNECT.signal(()); // notify radar task
         info!("Disconnected — re-advertising...");
     }

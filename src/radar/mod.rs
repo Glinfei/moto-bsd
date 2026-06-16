@@ -7,6 +7,7 @@ use crate::bsd::{AlertLevel, BsdContext};
 use crate::error::{LogError, SystemError};
 use crate::led::RadarLedState;
 use self::frame::FrameParser;
+use crate::usb_log;
 use defmt::info;
 use embassy_nrf::buffered_uarte::BufferedUarte;
 use embassy_nrf::peripherals::{UARTE0, TIMER1};
@@ -24,7 +25,9 @@ enum State { WaitReset, Init, Read, WaitingReconnect }
 enum ReadPhase { Normal, Idle }
 
 /// How long an alert stays active after the last target leaves (ms).
-const ALERT_HOLD_MS: u64 = 3000;
+/// 1 s is long enough to smooth frame-to-frame jitter (10 frames at 100 ms)
+/// but short enough not to feel "stuck" when a target genuinely leaves.
+const ALERT_HOLD_MS: u64 = 1000;
 
 // ── Main task ───────────────────────────────────────────────────────
 
@@ -75,9 +78,11 @@ impl Context {
 
     async fn run_wait_reset(mut self) -> Self {
         info!("Radar: powered off, waiting for wake signal");
+        usb_log!(INFO, "Radar: powered off, waiting BLE");
         RADAR_LED_STATE.signal(RadarLedState::Off);
         RADAR_RESET_SIGNAL.wait().await;
         info!("Radar: wake signal received, starting init");
+        usb_log!(INFO, "Radar: wake signal, starting init");
         self.state = State::Init;
         self
     }
@@ -100,15 +105,18 @@ impl Context {
             }
         }
         info!("Radar: drained {} boot bytes, waiting for binary mode (3s)...", n);
+        usb_log!(INFO, "Radar: drained {} boot bytes", n);
         Timer::after(Duration::from_secs(3)).await;
 
         info!("Radar: sending enable command");
         let cmd = build_command(types::cmd::RADAR_ENABLE, &[0x01]);
         if self.uart.write_all(&cmd).await.is_err() {
             info!("Radar: enable FAILED");
+            usb_log!(ERROR, "Radar: enable FAILED");
             RADAR_LED_STATE.signal(RadarLedState::Error);
         } else {
             info!("Radar: enable sent OK");
+            usb_log!(INFO, "Radar: enable sent OK");
             RADAR_LED_STATE.signal(RadarLedState::Ok);
         }
         Timer::after(Duration::from_millis(500)).await;
@@ -116,14 +124,20 @@ impl Context {
         // Query radar version.
         let ver = query_version(&mut self.uart).await;
         match ver {
-            Some((sw, hw)) => info!("Radar: SW v{}.{}.{} HW v{}.{}",
-                sw.0, sw.1, sw.2, hw.0, hw.1),
-            None => info!("Radar: version query failed"),
+            Some((sw, hw)) => {
+                info!("Radar: SW v{}.{}.{} HW v{}.{}", sw.0, sw.1, sw.2, hw.0, hw.1);
+                usb_log!(INFO, "Radar: SW v{}.{}.{} HW v{}.{}", sw.0, sw.1, sw.2, hw.0, hw.1);
+            }
+            None => {
+                info!("Radar: version query failed");
+                usb_log!(WARN, "Radar: version query failed");
+            }
         }
 
         self.parser.reset();
         self.first_frame = true;
         info!("Radar: init complete, entering monitor mode");
+        usb_log!(INFO, "Radar: init complete, monitoring");
         self.state = State::Read;
         self
     }
@@ -137,6 +151,7 @@ impl Context {
                 RADAR_RESET_SIGNAL.try_take();
                 self.drain().await;
                 info!("Radar: reset signal → re-init");
+                usb_log!(INFO, "Radar: reset signal, re-init");
                 self.state = State::Init;
                 return self;
             }
@@ -144,6 +159,7 @@ impl Context {
                 RADAR_DISCONNECT.try_take();
                 self.drain().await;
                 info!("Radar: BLE disconnected, waiting 30s for reconnect");
+                usb_log!(INFO, "Radar: BLE lost, grace 30s");
                 self.state = State::WaitingReconnect;
                 return self;
             }
@@ -163,6 +179,7 @@ impl Context {
                     if let Some(f) = self.parser.feed(b) {
                         if self.first_frame {
                             info!("Radar: first frame received (type {}), communication OK", f.typ);
+                            usb_log!(INFO, "Radar: first frame (type {}), comm OK", f.typ);
                             self.first_frame = false;
                         }
                         if f.typ == types::report_type::BSD {
@@ -200,12 +217,14 @@ impl Context {
             if RADAR_RESET_SIGNAL.signaled() {
                 RADAR_RESET_SIGNAL.try_take();
                 info!("Radar: reconnected within 30s, resuming monitor");
+                usb_log!(INFO, "Radar: reconnected, resuming");
                 RADAR_LED_STATE.signal(RadarLedState::Ok);
                 self.state = State::Read;
                 return self;
             }
             if Instant::now() >= deadline {
                 info!("Radar: no reconnect, powering off");
+                usb_log!(INFO, "Radar: timeout, power off");
                 RADAR_POWER_CMD.signal(false);
                 RADAR_LED_STATE.signal(RadarLedState::Off);
                 self.state = State::WaitReset;

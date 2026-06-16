@@ -43,3 +43,9 @@ pub static BATTERY_LOW: Signal<CriticalSectionRawMutex, bool> = Signal::new();
 
 /// Debug override → LED (highest priority). Consumer: led_task.
 pub static LED_MODE: Signal<CriticalSectionRawMutex, LedMode> = Signal::new();
+
+// ── USB Serial (debug only) ───────────────────────────────────────────
+
+/// USB serial log forward channel. Producer: `usb_log!()` macro. Consumer: usb_serial_task.
+#[cfg(feature = "debug")]
+pub static USB_LOG_CHANNEL: Channel<CriticalSectionRawMutex, heapless::String<128>, 16> = Channel::new();
