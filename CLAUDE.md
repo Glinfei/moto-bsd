@@ -1,62 +1,45 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Moto-BSD: motorcycle blind spot detection firmware for nRF52840 + AT6010 60GHz radar.
+Full development manual: [doc/DEVELOPMENT.md](doc/DEVELOPMENT.md)
 
-## Project Overview
+## Quick Reference
 
-`moto-bsd` is an embedded Rust firmware project for the **nRF52840** SoC with the Nordic **S140 SoftDevice** (v7.3.0 BLE stack). Currently implements a BLE Battery Service peripheral that reads SAADC data on P0.29 and notifies connected clients every second.
+- **Target**: `thumbv7em-none-eabihf`
+- **Build**: `cargo build` / `cargo run` (probe-rs flash + RTT)
+- **SD**: S140 v7.3.0, Flash 0x00000-0x27000, RAM base 0x20002CE0
+- **nrf-softdevice**: MUST use local path `../nrf-softdevice/nrf-softdevice` (crates.io version conflicts with embassy-nrf)
+- **Flash layout**: Bootloader @ 0xF4000 (48K), App max 820K (single-bank)
 
-- **Target**: `thumbv7em-none-eabihf` (ARM Cortex-M4F with FPU)
-- **Framework**: Embassy (async) + nrf-softdevice (BLE)
-- **SoftDevice**: S140, occupying FLASH 0-156K and RAM base at `0x20002ce0`
+## Critical Rules
 
-## Build & Run
+1. Never access POWER or TEMP peripherals directly — SoftDevice owns them. Use `SoftwareVbusDetect` for USB, hardcode temperature.
+2. Every Signal has exactly ONE consumer. Add new signals to `signals.rs`.
+3. Interrupt priorities: P0 (SD internal), P1 (SWI2 SD events), P2 (GPIO/TIME), P3 (SAADC/UART/USBD).
+4. USB CDC ACM `write_packet()` max 64 bytes per call. Split larger buffers with `.chunks(64)`.
+5. DFU zip needs `--dev-type 0x0052 --sd-req 0x0123` (S140 7.3.0 FWID).
+6. `usb_log!()` for USB serial, `info!()` for RTT. Different format syntax (fmt vs defmt).
+
+## Key Files
+
+| File | Role |
+|------|------|
+| `src/bin/moto_bsd.rs` | Main entry, task spawn, BLE loop |
+| `src/radar/mod.rs` | Radar state machine, UART, hold_alert(1s) |
+| `src/radar/frame.rs` | AT6010 0x5A frame parser |
+| `src/bsd/mod.rs` | Alert decision: angle zone → distance → velocity escalate → debounce(2 frames) |
+| `src/bsd/config.rs` | Thresholds: CRITICAL(2m), WARNING(5m), FAST_APPROACH(5m/s) |
+| `src/ble/mod.rs` | GATT services (DIS + BAS + BSD custom) |
+| `src/signals.rs` | All cross-task Signal/Channel |
+| `src/device/mod.rs` | Battery (VDDHDIV5), USB detection, temperature (hardcoded) |
+| `src/led/mod.rs` | PWM breathing LED (P0.15, active-low) |
+| `.cargo/config.toml` | Runner + env (PN/SN/HW/SW versions) |
+| `memory-nrf52840.x` | Linker script (app @ 0x27000) |
+
+## Rescue
 
 ```bash
-cargo build                            # debug build
-cargo run                              # build, flash via probe-rs, and attach RTT log
+probe-rs erase --chip nRF52840_xxAA --speed 10000
+probe-rs download --chip nRF52840_xxAA --speed 10000 --format hex <bootloader_combined.hex>
+cargo run
 ```
-
-Default features (`nrf52840` + `ble-gatt-server`) are already set — no extra flags needed.
-
-The build script (build.rs) copies `memory-nrf52840.x` to the linker search path and sets up cortex-m-rt/defmt linker scripts.
-
-## Architecture
-
-### Async runtime
-
-Embassy executor (`executor-thread` + `executor-interrupt`) runs two concurrent tasks:
-
-1. **`softdevice_task`** — drives the SoftDevice event loop (`sd.run().await`)
-2. **`main`** — initializes hardware, advertises BLE, then races two futures with `futures::select`:
-   - `notify_adc_value` — samples SAADC every second, notifies connected client
-   - `gatt_server::run` — handles GATT events from the connected client
-
-When the GATT connection drops or the ADC future errors, the loop returns to advertising.
-
-### BLE GATT service
-
-Defined via `nrf-softdevice` proc macros:
-
-- `#[nrf_softdevice::gatt_service(uuid = "180f")]` on `BatteryService` struct — declares the standard Battery Service
-- `#[characteristic(uuid = "2a19", read, notify)]` on the `battery_level: i16` field
-- `#[nrf_softdevice::gatt_server]` on `Server` struct — generates the GATT server event loop
-
-### Hardware
-
-- **SAADC**: single-ended on P0.29, calibrated once at startup
-- **LFCLK**: internal RC oscillator (500 ppm accuracy)
-- **NFC pins** (P0.09/P0.10): configured as GPIO via `nfc-pins-as-gpio` feature
-- **RAM for softdevice**: 11488 bytes (origin `0x20002ce0`, set in `memory-nrf52840.x`)
-
-## Key Constraints
-
-- Only **one BLE connection** at a time (`conn_count: 1` in gap config)
-- ATT MTU of 256 bytes
-- The `ble-central` feature is intentionally disabled — this firmware is peripheral-only
-- No BLE security (no `ble-sec`) and no L2CAP (`ble-l2cap`)
-
-## Dependencies
-
-- **nrf-softdevice** / **nrf-softdevice-s140**: **must** use local paths (`../nrf-softdevice/nrf-softdevice`). The crates.io versions depend on `nrf52840-pac` which conflicts with `embassy-nrf`'s `nrf-pac` — causes `__INTERRUPTS` duplicate symbol linker error.
-- All other dependencies come from crates.io (via rsproxy mirror).

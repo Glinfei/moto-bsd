@@ -1,22 +1,21 @@
-//! BSD (Blind Spot Detection) alert decision engine.
+//! 后向感知告警决策引擎。
 //!
-//! Takes parsed radar BSD detection data and determines whether to trigger
-//! an alert based on blind spot zones, distance, and velocity thresholds.
-//!
-//! Left and right blind spots are evaluated independently.
+//! 综合距离 + 靠近速度 + TTC 兜底判定。
+//! 距离越近，距离权重越高；距离越远，速度权重越高。
 
 pub mod config;
 use crate::radar::types::BsdDetection;
 use heapless::Vec;
 
-/// Alert severity level.
+/// 告警等级 — 对应 App 不同闪烁频率。
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[derive(defmt::Format)]
 #[repr(u8)]
 pub enum AlertLevel {
-    NoAlert = 0,
-    Warning = 1,
-    Critical = 2,
+    NoAlert  = 0,   // 灰常亮
+    Warning  = 1,   // 黄 1000ms 闪烁
+    Alert    = 2,   // 黄 500ms 闪烁
+    Critical = 3,   // 红 200ms 闪烁
 }
 
 /// Which side a target is on.
@@ -80,23 +79,38 @@ impl BsdContext {
                 None => continue, // not in any blind spot
             };
 
-            // Determine base alert level from distance
+            // ── 决策矩阵：距离越近权重越高，距离越远速度权重越高 ──
             let abs_range = obj.range_m.abs();
+            let approach_speed = obj.velocity_ms; // 正=靠近, 负=远离
+
             let mut level = if abs_range < config::CRITICAL_RANGE_M {
-                AlertLevel::Critical
-            } else if abs_range < config::WARNING_RANGE_M {
-                AlertLevel::Warning
+                AlertLevel::Critical // < 2m — 贴车身
+            } else if abs_range < config::BLIND_RANGE_M {
+                if approach_speed > config::BLIND_FAST_MS { AlertLevel::Critical }
+                else { AlertLevel::Warning } // 2-5m — 盲区有车
+            } else if abs_range < config::NEAR_RANGE_M {
+                if approach_speed > config::NEAR_FAST_MS { AlertLevel::Alert }
+                else if approach_speed > config::NEAR_SLOW_MS { AlertLevel::Warning }
+                else { AlertLevel::NoAlert } // 5-15m — 速度参与
+            } else if abs_range < config::FAR_RANGE_M {
+                if approach_speed > config::FAR_FAST_MS { AlertLevel::Alert }
+                else if approach_speed > config::FAR_SLOW_MS { AlertLevel::Warning }
+                else { AlertLevel::NoAlert } // 15-30m — 只看高速
             } else {
-                AlertLevel::NoAlert
+                AlertLevel::NoAlert // > 30m
             };
 
-            // Escalate if approaching fast
-            if obj.velocity_ms > config::FAST_APPROACHING_MS {
-                level = match level {
-                    AlertLevel::NoAlert => AlertLevel::Warning,
-                    AlertLevel::Warning => AlertLevel::Critical,
-                    AlertLevel::Critical => AlertLevel::Critical,
-                };
+            // ── TTC 兜底：无论距离，快到就要撞 ───────────
+            if level != AlertLevel::NoAlert && approach_speed > 0 {
+                let ttc = abs_range as f32 / approach_speed as f32;
+                if ttc < config::TTC_CRITICAL_S {
+                    level = AlertLevel::Critical;
+                }
+            }
+
+            // ── 远离过滤：远去且出盲区就不报 ──────────────
+            if approach_speed < 0 && abs_range > config::BLIND_RANGE_M {
+                level = AlertLevel::NoAlert;
             }
 
             // Debounce: only promote if seen consecutively

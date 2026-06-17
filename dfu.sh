@@ -2,6 +2,7 @@
 set -e
 MODE=${1:-release}
 
+cargo clean
 cargo build --$MODE
 cargo objcopy --$MODE --bin moto_bsd -- -O ihex target/dfu_app.hex
 adafruit-nrfutil dfu genpkg \
