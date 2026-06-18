@@ -8,8 +8,9 @@ version = "0.1.0"
 default = [
     "ble-gatt-server",
     "nrf52840",
-    "debug"
 ]
+# 需要 USB 串口调试时: --features debug
+# debug feature 会使固件体积增大 ~29KB 可能导致 BLE OTA DFU 失败
 
 debug = ["dep:embassy-usb", "dep:embassy-futures"]
 ble-gatt-server = ["nrf-softdevice/ble-gatt-server"]
@@ -50,6 +51,11 @@ required-features = ["ble-gatt-server"]
 [profile.dev]
 debug = 2
 opt-level = 1
+
+[profile.release]
+opt-level = "z"     # 激进优化体积
+lto = true          # 链接时优化
+codegen-units = 1   # 单个代码生成单元，更优优化
 
 # VSCode + probe-rs debug launch configuration
 # Install "probe-rs.probe-rs-debugger" extension, then F5 to debug.

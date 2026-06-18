@@ -220,7 +220,17 @@ for chunk in msg.as_bytes().chunks(64) {
 }
 ```
 
-### 10. 中断优先级管理
+### 10. release 构建 defmt 解析失败
+
+**问题**：`cargo run --release` 报错 `Failed to parse defmt data: .defmt section found, but no version symbol`。
+
+**原因**：`Cargo.toml` 中 `[profile.release]` 配置了 `strip = "symbols"`，把 defmt 版本符号 `__DEFMT_VERSION` 也一起删掉了，probe-rs 无法解析日志格式。
+
+**解决**：去掉 `strip = "symbols"`，保留 LTO 和 `opt-level = "s"` 即可。
+
+---
+
+### 11. 中断优先级管理
 
 nRF52840 Cortex-M4 有 8 个优先级 (0=最高, 7=最低)。SoftDevice 内部使用 P0 做射频时序。中断优先级**不得**与 SoftDevice 竞争：
 

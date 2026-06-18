@@ -399,14 +399,26 @@ async fn main(spawner: Spawner) {
                     }
                 }
                 BsdServiceEvent::DfuTriggerWrite(val) => {
-                    if val == 0x01 {
-                        info!("DFU trigger — OTA reset to bootloader");
-                        usb_log!(INFO, "Phone: DFU triggered — rebooting");
-                        cortex_m::interrupt::free(|_| {
-                            // 0xA8 = DFU_MAGIC_OTA_RESET: single reset into BLE DFU mode.
-                            unsafe { core::ptr::write_volatile(0x4000_051C as *mut u32, 0xA8); }
-                            cortex_m::peripheral::SCB::sys_reset();
-                        });
+                    match val {
+                        0x01 => {
+                            info!("DFU trigger — OTA (BLE) mode");
+                            cortex_m::interrupt::free(|_| {
+                                // 0xA8 = DFU_MAGIC_OTA_RESET
+                                unsafe { core::ptr::write_volatile(0x4000_051C as *mut u32, 0xA8); }
+                                cortex_m::peripheral::SCB::sys_reset();
+                            });
+                        }
+                        0x02 => {
+                            info!("DFU trigger — UF2 (USB) mode");
+                            cortex_m::interrupt::free(|_| {
+                                // 0x57 = DFU_MAGIC_UF2_RESET
+                                unsafe { core::ptr::write_volatile(0x4000_051C as *mut u32, 0x57); }
+                                cortex_m::peripheral::SCB::sys_reset();
+                            });
+                        }
+                        _ => {
+                            info!("DFU trigger — unknown mode: {}", val);
+                        }
                     }
                 }
                 BsdServiceEvent::SystemResetWrite(_) => {

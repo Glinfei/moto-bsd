@@ -24,9 +24,6 @@ const ADC_MAX: u32 = 0x0FFF;
 
 // ─── LiPo Battery Constants ──────────────────────────────────────────
 
-/// LiPo full voltage (mV)
-const LIPO_FULL_MV: u32 = 4200;
-
 /// LiPo empty voltage (mV) — below this, the cell is damaged.
 const LIPO_EMPTY_MV: u32 = 3200;
 
@@ -91,18 +88,54 @@ pub async fn read_battery_mv(saadc: &mut Saadc<'_, 1>) -> u16 {
 
 /// Convert LiPo voltage (mV) to percentage (0-100).
 ///
-/// Uses linear interpolation between empty and full voltages.
+/// Piecewise linear interpolation over a standard LiPo discharge curve.
+/// Eliminates the flat-region error (3.7–3.85 V) where linear mapping
+/// would report ~50 % across the entire 30–70 % range.
+///
+/// Table points derived from a typical 1S LiPo under 0.2–0.5C load.
 pub fn lipo_voltage_to_pct(mv: u16) -> u8 {
+    // (voltage_mV, percentage) — descending by voltage.
+    static CURVE: [(u16, u8); 12] = [
+        (4200, 100),
+        (4100,  90),
+        (4030,  80),
+        (3960,  70),
+        (3890,  60),
+        (3830,  50),
+        (3780,  40),
+        (3740,  30),
+        (3690,  20),
+        (3600,  10),
+        (3450,   5),
+        (3200,   0),
+    ];
+
     let mv = mv as u32;
-    if mv >= LIPO_FULL_MV {
-        return 100;
+
+    // Clamp to curve bounds.
+    if mv >= CURVE[0].0 as u32 {
+        return CURVE[0].1;
     }
-    if mv <= LIPO_EMPTY_MV {
-        return 0;
+    let last = CURVE[CURVE.len() - 1];
+    if mv <= last.0 as u32 {
+        return last.1;
     }
-    // Linear: (mv - EMPTY) / (FULL - EMPTY) * 100
-    let pct = (mv - LIPO_EMPTY_MV) * 100 / (LIPO_FULL_MV - LIPO_EMPTY_MV);
-    pct as u8
+
+    // Find the first table entry below the measured voltage,
+    // then interpolate between that entry and the one above it.
+    for i in 1..CURVE.len() {
+        let hi = CURVE[i - 1]; // higher voltage, higher %
+        let lo = CURVE[i];     // lower voltage, lower %
+        if mv >= lo.0 as u32 {
+            let v_range = (hi.0 - lo.0) as u32;
+            let p_range = hi.1 - lo.1;
+            let offset = mv - lo.0 as u32;
+            let pct = lo.1 as u32 + (offset * p_range as u32) / v_range;
+            return pct as u8;
+        }
+    }
+
+    0
 }
 
 // ─── USB Power / Charging Detection ──────────────────────────────────
