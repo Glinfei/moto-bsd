@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2025 Gan Linfei <gan.linfei@outlook.com>
+
 //! AT6010 SOC HCI Protocol type definitions.
 
 /// Auto-report frame header byte

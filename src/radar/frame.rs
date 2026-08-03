@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2025 Gan Linfei <gan.linfei@outlook.com>
+
 //! AT6010 auto-report frame parser.
 //!
 //! The AT6010 sends auto-report frames with HEAD=0x5A, format:

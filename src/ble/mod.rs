@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2025 Gan Linfei <gan.linfei@outlook.com>
+
 //! BLE GATT services:
 //!   - 0x180A Device Information Service (standard)
 //!   - 0x180F Battery Service (standard)

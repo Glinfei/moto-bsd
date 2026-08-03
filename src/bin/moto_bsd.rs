@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2025 Gan Linfei <gan.linfei@outlook.com>
+
 //! Moto-BSD: Motorcycle Blind Spot Detection Firmware
 //!
 //! nRF52840 + AT6010 60GHz radar via UART + BLE notifications to smartphone.

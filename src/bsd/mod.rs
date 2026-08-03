@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2025 Gan Linfei <gan.linfei@outlook.com>
+
 //! 后向感知告警决策引擎。
 //!
 //! 综合距离 + 靠近速度 + TTC 兜底判定。

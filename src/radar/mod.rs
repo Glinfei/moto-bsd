@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2025 Gan Linfei <gan.linfei@outlook.com>
+
 //! Radar module: AT6010 UART communication, init, BSD frame parsing.
 
 pub mod frame;

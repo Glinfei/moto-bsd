@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2025 Gan Linfei <gan.linfei@outlook.com>
+
 //! 后向感知系统配置。
 //!
 //! 距离越近，距离权重越高；距离越远，速度权重越高。

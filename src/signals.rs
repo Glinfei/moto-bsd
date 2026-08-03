@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2025 Gan Linfei <gan.linfei@outlook.com>
+
 //! All cross-module signals and channels. Single source of truth.
 //!
 //! Every signal has exactly ONE consumer — no races.

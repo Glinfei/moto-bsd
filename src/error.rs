@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2025 Gan Linfei <gan.linfei@outlook.com>
+
 //! System error types — `thiserror`-style for `no_std`/`defmt`.
 
 use defmt::Formatter;

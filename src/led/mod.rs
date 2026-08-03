@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2025 Gan Linfei <gan.linfei@outlook.com>
+
 //! Status LED — PWM breathing on P0.15 (active-low).
 //!
 //! Priority: debug LED_MODE > battery_full > radar_state.
