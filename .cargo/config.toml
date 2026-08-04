@@ -14,6 +14,7 @@ target = "thumbv7em-none-eabihf" # Cortex-M4F and Cortex-M7F (with FPU)
 
 [env]
 DEFMT_LOG = "info"
+MOTO_BSD_MFR = "Glinfei"
 MOTO_BSD_NAME = "MotoBSD"
 MOTO_BSD_PN = "MS60-3015S80M4"
 MOTO_BSD_SN = "00000001"

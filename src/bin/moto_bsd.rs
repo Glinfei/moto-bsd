@@ -320,6 +320,7 @@ async fn main(spawner: Spawner) {
     let sd = Softdevice::enable(&sd_config);
     let server = unwrap!(Server::new(sd));
     // Device Information Service — env overrides in .cargo/config.toml.
+    const MFR: &str = match option_env!("MOTO_BSD_MFR") { Some(v) => v, None => "MotoBSD" };
     const PN: &str = match option_env!("MOTO_BSD_PN") { Some(v) => v, None => "MS60-3015S80M4" };
     const SN: &str = match option_env!("MOTO_BSD_SN") { Some(v) => v, None => "00000001" };
     const HW: &str = match option_env!("MOTO_BSD_HW_VER") { Some(v) => v, None => "1.0.0" };
@@ -376,7 +377,7 @@ async fn main(spawner: Spawner) {
             let _ = server.dis.$method(&s);
         };
     }
-    set_str!(manufacturer_name_set, "MotoBSD", 16);
+    set_str!(manufacturer_name_set, MFR, 16);
     set_str!(model_number_set, PN, 16);
     set_str!(serial_number_set, SN, 16);
     set_str!(hardware_revision_set, HW, 8);
