@@ -330,6 +330,19 @@ moto-bsd/
 
 ---
 
+## 版本号管理
+
+- **SW_VER**（DIS `0x2A26`，手机可见）：语义化主版本，手动维护于 `.cargo/config.toml` 的 `MOTO_BSD_SW_VER`
+- **git 构建信息**：`build.rs` 注入 `MOTO_BSD_GIT_DESCRIBE`（`git describe --tags --always --dirty`），
+  拼接到 DIS 固件版本（≤24B）和启动日志；`rerun-if-changed` 覆盖 `.git/HEAD`、`.git/index`、`.git/refs/tags`，
+  commit / dirty / tag 变化后自动重编
+- **DFU application-version**：`dfu.sh` 默认取 `git rev-list --count HEAD`（单调递增），可用 `APP_VER=...` 覆盖
+- **发版**：升 `MOTO_BSD_SW_VER` → 打 tag `vX.Y.Z` → `./dfu.sh` → 实测 OTA
+
+无 git 环境（源码包/CI 不带历史）时自动降级：DIS 只显示 SW_VER，DFU 版本回退 `0xFF`。
+
+---
+
 ## 调试技巧
 
 ### RTT 日志（probe-rs 自动捕获）

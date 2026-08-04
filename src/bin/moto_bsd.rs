@@ -245,8 +245,19 @@ async fn update_device_status(
 
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
+    // Git build metadata injected by build.rs (tag/commit + dirty marker).
+    // Empty when built without a git checkout.
+    const GIT_DESCRIBE: &str = match option_env!("MOTO_BSD_GIT_DESCRIBE") {
+        Some(v) => v,
+        None => "",
+    };
+
     info!("Moto-BSD firmware starting...");
     usb_log!(INFO, "Moto-BSD v{} starting", SW);
+    if !GIT_DESCRIBE.is_empty() {
+        info!("Build: {}", GIT_DESCRIBE);
+        usb_log!(INFO, "Build: {}", GIT_DESCRIBE);
+    }
 
     let mut cfg = embassy_nrf::config::Config::default();
     cfg.gpiote_interrupt_priority = interrupt::Priority::P2;
@@ -369,7 +380,18 @@ async fn main(spawner: Spawner) {
     set_str!(model_number_set, PN, 16);
     set_str!(serial_number_set, SN, 16);
     set_str!(hardware_revision_set, HW, 8);
-    set_str!(firmware_revision_set, SW, 8);
+    // Firmware revision: semantic version + git suffix, e.g. "1.1.5 (7026a00-dirty)".
+    // Characteristic is ≤24 B; without git metadata it is just the plain SW_VER.
+    {
+        let mut fw_rev: heapless::String<24> = heapless::String::new();
+        let _ = fw_rev.push_str(SW);
+        if !GIT_DESCRIBE.is_empty() {
+            let _ = fw_rev.push_str(" (");
+            let _ = fw_rev.push_str(GIT_DESCRIBE);
+            let _ = fw_rev.push(')');
+        }
+        let _ = server.dis.firmware_revision_set(&fw_rev);
+    }
 
     // --- Persistent config: try flash first, fall back to env default ---
     let mut flash = Flash::take(sd);
@@ -424,8 +446,8 @@ async fn main(spawner: Spawner) {
         let batt_mv = device::read_battery_mv(&mut saadc).await;
         let batt_pct = device::lipo_voltage_to_pct(batt_mv);
         let usb = device::is_usb_connected();
-        info!("Self-check: PN={=str} SN={=str} HW={=str} SW={=str}",
-            PN, SN, HW, SW);
+        info!("Self-check: PN={=str} SN={=str} HW={=str} SW={=str} build={=str}",
+            PN, SN, HW, SW, if GIT_DESCRIBE.is_empty() { "-" } else { GIT_DESCRIBE });
         info!("Self-check: batt={=u16}mV {=u8}pct USB={=bool} temp={=i16}",
             batt_mv, batt_pct, usb, device::read_temperature());
         usb_log!(INFO, "Self-check: {}mV {}% USB={} sw={}", batt_mv, batt_pct, usb, SW);

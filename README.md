@@ -24,6 +24,7 @@
 - [调试工具](#-调试工具)
 - [项目结构](#-项目结构)
 - [配置参数](#-配置参数)
+- [版本号管理](#-版本号管理)
 - [LED 状态说明](#-led-状态说明)
 - [踩坑记录](#-踩坑记录)
 - [路线图](#-路线图)
@@ -288,7 +289,7 @@ TTC 兜底:
 | | | Model Number | `0x2A24` | Read | `"MS60-3015S80M4"` |
 | | | Serial Number | `0x2A25` | Read | 设备序列号 |
 | | | Hardware Revision | `0x2A27` | Read | `"1.0.0"` |
-| | | Firmware Revision | `0x2A26` | Read | `"1.1.5"` |
+| | | Firmware Revision | `0x2A26` | Read | ≤24B UTF-8，如 `1.1.5 (537f712-dirty)` |
 | Battery | `0x180F` | Battery Level | `0x2A19` | Read, Notify | `0-100` (%) |
 
 #### 自定义 Moto-BSD 服务 (UUID: `b1d30000-...`)
@@ -589,6 +590,27 @@ moto-bsd/
 | `TTC_CRITICAL_S` | 1.0s | TTC 小于此值 → Critical |
 | `MIN_CONSECUTIVE_DETECTIONS` | 2 帧 | 去抖连续帧数 |
 | `DEVICE_STATUS_INTERVAL_MS` | 5000ms | 设备状态上报间隔 |
+
+---
+
+## 🔖 版本号管理
+
+固件版本由**语义化主版本（手动）+ git 构建信息（自动）**两部分组成：
+
+| 版本 | 来源 | 说明 |
+|------|------|------|
+| SW_VER（DIS `0x2A26`） | `.cargo/config.toml` 的 `MOTO_BSD_SW_VER` | 语义化版本（如 `1.1.5`），发版时手动升号 |
+| git 后缀 | `build.rs` 自动注入 `git describe --tags --always --dirty` | 如 `1.1.5 (537f712-dirty)`；无 git 时仅显示 SW_VER |
+| DFU application-version | `dfu.sh` 自动取 git commit 数 | 单调递增，保证 OTA 新包版本更新；可用 `APP_VER=0x1234 ./dfu.sh` 覆盖 |
+
+**发版流程**：
+
+1. 更新 `.cargo/config.toml` 中的 `MOTO_BSD_SW_VER`（如 `1.2.0`）
+2. 提交代码并打 tag：`git tag v1.2.0`
+3. 构建发布包：`./dfu.sh`（自动带上 tag 和 commit 信息）
+4. 实测一次 OTA 升级确认 Bootloader 接受新版本
+
+> 💡 tag 打上后，DIS 固件版本和启动日志会自动显示 `1.2.0 (v1.2.0)` 或 `1.2.0 (v1.2.0-dirty)`；没有 tag 时显示短 hash。
 
 ---
 

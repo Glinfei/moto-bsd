@@ -39,7 +39,8 @@ pub struct DeviceInfoService {
 
     /// Firmware revision.
     #[characteristic(uuid = "2a26", read)]
-    pub firmware_revision: heapless::String<8>,
+    /// ≤24 B: semantic version + optional git build suffix (e.g. "1.1.5 (7026a00-dirty)").
+    pub firmware_revision: heapless::String<24>,
 }
 
 // ── Standard: Battery Service (0x180F) ─────────────────────────────

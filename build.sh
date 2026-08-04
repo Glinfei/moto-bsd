@@ -25,6 +25,7 @@ echo ""
 echo "=== Output ==="
 ls -lh target/dfu_app.hex target/dfu_app.uf2 target/dfu_update.zip 2>/dev/null
 arm-none-eabi-size target/thumbv7em-none-eabihf/$MODE/moto_bsd
+echo "Git: $(git describe --tags --always --dirty 2>/dev/null || echo 'no git')"
 echo ""
 echo "BLE DFU: nRF Connect → dfu_update.zip  (Device=0x0052, sd-req=0x0123, PRN≤8)"
 echo "USB DFU: 双击Reset → 拖入 dfu_app.uf2"
