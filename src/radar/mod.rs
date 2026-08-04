@@ -6,7 +6,7 @@
 pub mod frame;
 pub mod types;
 
-use crate::bsd::BsdContext;
+use crate::bsd::BsdReport;
 use crate::error::{LogError, SystemError};
 use crate::led::RadarLedState;
 use self::frame::FrameParser;
@@ -48,7 +48,6 @@ struct Context {
     state: State,
     uart: BufferedUarte<'static, UARTE0, TIMER1>,
     parser: FrameParser,
-    bsd_ctx: BsdContext,
     first_frame: bool,
 }
 
@@ -58,7 +57,6 @@ impl Context {
             state: State::WaitReset,
             uart,
             parser: FrameParser::new(),
-            bsd_ctx: BsdContext::new(),
             first_frame: true,
         }
     }
@@ -173,7 +171,7 @@ impl Context {
                         }
                         if f.typ == types::report_type::BSD {
                             if let Some(d) = f.decode_bsd() {
-                                let r = self.bsd_ctx.resolve_alert(&d);
+                                let r = BsdReport::from_detection(&d);
                                 if BSD_RESULT_CHANNEL.try_send(r).is_err() {
                                     SystemError::ChannelFull.log();
                                 }

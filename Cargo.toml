@@ -12,7 +12,7 @@ default = [
 # 需要 USB 串口调试时: --features debug
 # debug feature 会使固件体积增大 ~29KB 可能导致 BLE OTA DFU 失败
 
-debug = ["dep:embassy-usb", "dep:embassy-futures"]
+debug = ["dep:embassy-usb"]
 ble-gatt-server = ["nrf-softdevice/ble-gatt-server"]
 
 nrf52840 = [
@@ -39,7 +39,7 @@ heapless = "0.9"
 static_cell = "2"
 nrf-pac = "0.1.0"
 embassy-usb = { version = "0.4.0", optional = true, features = ["defmt"] }
-embassy-futures = { version = "0.1.0", optional = true }
+embassy-futures = "0.1.0"
 
 [[bin]]
 name = "moto_bsd"

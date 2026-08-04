@@ -40,7 +40,7 @@ src/
 │   ├── frame.rs           # AT6010 自动上报帧解析器 (HEAD=0x5A)
 │   └── types.rs           # 协议常量 + BSD 数据结构
 ├── bsd/
-│   ├── mod.rs             # BSD 告警决策引擎（盲区判定+去抖）
+│   ├── mod.rs             # BSD 透传（全目标零裁剪 + 左右标记）
 │   └── config.rs          # 编译期配置常量
 ├── ble/mod.rs              # BLE GATT 服务定义 (DIS + BAS + BSD)
 ├── config_store.rs         # 设备配置 Flash 持久化（设备名）
@@ -54,7 +54,7 @@ src/
 ```
 main (embassy executor 主线程)
 ├── spawn softdevice_task        — 驱动 BLE SoftDevice 事件循环（debug 时转发 VBUS 事件）
-├── spawn radar_receiver_task    — UART 读取 → 帧解析 → BSD 决策 → Channel
+├── spawn radar_receiver_task    — UART 读取 → 帧解析 → BSD 透传 → Channel
 ├── spawn led_task               — PWM 输出（debug > USB充电 > 低电量 > 雷达状态）
 ├── spawn radar_power_task       — P0.13 电源控制
 ├── spawn usb_serial_task        — CDC ACM 虚拟串口（仅 debug feature）
@@ -69,7 +69,7 @@ main (embassy executor 主线程)
 
 | 信号 | 类型 | 生产者 | 消费者 | 用途 |
 |------|------|--------|--------|------|
-| `BSD_RESULT_CHANNEL` | Channel\<16\> | radar_receiver | data_producer | BSD 告警结果 |
+| `BSD_RESULT_CHANNEL` | Channel\<16\> | radar_receiver | data_producer | BSD 透传帧 |
 | `RADAR_RESET_SIGNAL` | Signal\<()\> | main | radar_receiver | BLE 连接/手机唤醒 → re-init |
 | `RADAR_DISCONNECT` | Signal\<()\> | main | radar_receiver | BLE 断连 → 30s 保活 |
 | `RADAR_POWER_CMD` | Signal\<bool\> | main, phone, radar | radar_power | 雷达电源开关 |
@@ -127,7 +127,7 @@ Normal: with_timeout(1s, fill_buf)
   ├─ 有数据 → 逐字节喂解析器
   │   ├─ 解析到合法 0x5A 帧（checksum 通过）
   │   │   ├─ 首次: info 打印帧类型 → 确认通讯正常
-  │   │   └─ BSD 帧 (TYPE=7) → 解码 → BSD 决策 → 送 Channel
+  │   │   └─ BSD 帧 (TYPE=7) → 解码 → 全目标透传 → 送 Channel
   │   └─ 无合法帧（启动字节/噪声）→ 忽略
   ├─ UART 错误 → warn 日志 → Idle
   └─ 超时/空 → Idle
@@ -137,7 +137,7 @@ Idle: wait(1s) → Normal
 **通讯判定原则**：
 - 雷达仅在检测到目标时上报（协议 §3.4），无目标时静默属正常
 - 收到首帧合法 0x5A 帧 → 通讯确认（日志 + LED Ok）
-- 帧内有 BSD 目标数据 → 告警判定；帧内无目标 → 正常（空马路）
+- 帧内有 BSD 目标数据 → 全部透传给手机；无目标时模块静默 → 正常（空马路）
 - 不做主动轮询/看门狗：静默不判定为故障（见 §5）
 
 ---
@@ -162,8 +162,8 @@ Idle: wait(1s) → Normal
 |------|------|------|------|------|
 | DIS (标准) | `0x180A` | Firmware Rev `0x2A26` | Read | 字符串 ≤8B |
 | BAS (标准) | `0x180F` | Battery Level `0x2A19` | Read, Notify | 1B (0-100) |
-| BSD (自定义) | `b1d30000-...` | Alert Status `...0001` | Read, Notify | 1B |
-| | | Target Details `...0002` | Notify | ≤48B |
+| BSD (自定义) | `b1d30000-...` | Alert Status `...0001` | Read, Notify | 1B (左右有无目标) |
+| | | Target Details `...0002` | Notify | ≤33B (每帧全目标透传) |
 | | | Device Status `...0003` | Read, Notify | 5B |
 | | | Radar Power `...0005` | Read, Write | 1B |
 | | | LED Test `...0006` | Read, Write | 1B (仅 debug feature) |
@@ -174,15 +174,22 @@ Idle: wait(1s) → Normal
 ### 6.2 Alert Status 编码
 
 ```
-hi-nibble = left_level (0=NoAlert, 1=Warning, 2=Alert, 3=Critical)
-lo-nibble = right_level
+hi-nibble = 左有无目标 (0/1)
+lo-nibble = 右有无目标 (0/1)
 ```
+
+左右按角度正负 + 安装朝向镜像判定（模块朝后安装时：正角=骑手左侧、负角=骑手
+右侧，0°=正后方不计侧），仅作快速判断，**不裁剪任何上报数据**。
 
 ### 6.3 Target Details 编码
 
 ```
-[count: u8] [(range_m: i8, angle_deg: i8, velocity_ms: i8, obj_id: u8, level: u8, side: u8) × N]
+[count: u8] [(range_m: i8, angle_deg: i8, velocity_ms: i8, obj_id: u8) × N]
 ```
+
+目标由模块内部跟踪滤波后上报，`obj_id` 跨帧稳定；角度正=模块右侧、负=模块
+左侧（模块朝后安装时，模块右侧=骑手左侧）；速度正=靠近、负=远离。告警策略
+由 App 实现。
 
 ### 6.4 Device Status 编码（5 字节）
 
@@ -199,38 +206,37 @@ flags:
 
 ---
 
-## 7. BSD 告警算法
+## 7. BSD 数据透传
 
-### 7.1 盲区定义（编译期常量）
+### 7.1 设计原则
 
-| 参数 | 值 | 说明 |
-|------|----|------|
-| 左盲区 | -45° ~ -15° | 左后方 |
-| 右盲区 | 15° ~ 45° | 右后方 |
-| `CRITICAL_RANGE_M` | 2m | 贴车身 → 无条件 Critical |
-| `BLIND_RANGE_M` | 5m | 盲区 → 有车即报 |
-| `NEAR_RANGE_M` | 15m | 接近区 → 速度参与决策 |
-| `FAR_RANGE_M` | 30m | 感知区 → 只看高速逼近 |
-| `BLIND_FAST_MS` / `NEAR_FAST_MS` / `NEAR_SLOW_MS` / `FAR_FAST_MS` / `FAR_SLOW_MS` | 2 / 8 / 3 / 10 / 5 m/s | 速度阈值 |
-| `TTC_CRITICAL_S` | 1.0s | TTC 兜底 → Critical |
-| `MIN_CONSECUTIVE_DETECTIONS` | 2 帧 | 连续检测才触发 |
+AT6010 模块内部已完成目标检测、跟踪与滤波（`obj_id` 跨帧稳定关联同一目标，
+未检测到目标时不输出帧）。固件不设距离/速度阈值与去抖，避免重复滤波引入
+延迟；每帧全部目标**零裁剪**（不限角度/距离/速度）透传给手机，不降低模块
+探测能力，告警策略由 App 实现。
 
-### 7.2 决策流程
+左右标记按角度正负区分，并按安装朝向镜像（`RADAR_FACES_REAR`，默认模块朝后
+安装：正角=骑手左侧、负角=骑手右侧、0°=正后方不计侧），用于 `alert_status`
+和日志，不影响上报内容。
+
+**无目标清空**：模块仅在检测到目标时上报（协议 §3.4），无目标时静默；固件在
+连续 `BSD_CLEAR_TIMEOUT_MS`（500ms）未收到 BSD 帧时，主动通知
+`alert_status=0` 与 `target_details` count=0，避免 App 残留告警。
+
+> 模块手册规格：刷新时间 100ms（10 帧/秒）、建立探测时间 5s。
+
+### 7.2 透传流程
 
 ```
 1. 遍历 BSD 帧中所有目标
-2. 判断目标角度是否在盲区内 → 不在则跳过
-3. 距离定级:
-   - <2m → Critical（无条件）
-   - 2-5m → 速度 >2m/s 升级 Critical，否则 Warning
-   - 5-15m → 速度 >8m/s Alert，>3m/s Warning，否则 NoAlert
-   - 15-30m → 速度 >10m/s Alert，>5m/s Warning，否则 NoAlert
-   - >30m → NoAlert
-4. TTC 兜底: 距离/靠近速度 <1s → Critical（无论距离）
-5. 远离过滤: 速度<0 且距离>5m → 不报（已超车）
-6. 去抖: 同一 obj_id 连续出现 2 帧才触发；降级/消失立即清除
-7. 左右盲区独立判定，取各自最高告警等级
+2. 按角度正负（含安装朝向镜像）计算左右"有无目标"标记
+3. 全部目标打包透传: [count, (range, angle, vel, obj_id) × N]
+4. 每帧 notify alert_status + target_details，并打印 info/usb_log 日志
+5. 连续 500ms 无 BSD 帧 → 主动 notify 清空 (status=0, count=0)
 ```
+
+固件不再做任何阈值过滤、去抖或告警定级；`obj_id` 即模块内部跟踪 ID，App 可
+用它做跨帧关联与自定义去抖。
 
 ---
 
@@ -274,14 +280,7 @@ flags:
 
 | 常量 | 值 | 说明 |
 |------|----|------|
-| `LEFT_BLIND_SPOT` | (-45, -15) | 左盲区角度 |
-| `RIGHT_BLIND_SPOT` | (15, 45) | 右盲区角度 |
-| `CRITICAL_RANGE_M` | 2m | 临界告警距离 |
-| `BLIND_RANGE_M` | 5m | 盲区范围 |
-| `NEAR_RANGE_M` | 15m | 接近区范围 |
-| `FAR_RANGE_M` | 30m | 感知区范围 |
-| `BLIND_FAST_MS` / `NEAR_FAST_MS` / `NEAR_SLOW_MS` / `FAR_FAST_MS` / `FAR_SLOW_MS` | 2 / 8 / 3 / 10 / 5 | 速度阈值 (m/s) |
-| `TTC_CRITICAL_S` | 1.0s | TTC 兜底阈值 |
-| `MIN_CONSECUTIVE_DETECTIONS` | 2 | 去抖次数 |
+| `BSD_CLEAR_TIMEOUT_MS` | 500ms | 无 BSD 帧超时 → 主动通知清空 |
+| `RADAR_FACES_REAR` | true | 模块朝后安装；朝前时改 false 自动镜像左右 |
 | `DEVICE_STATUS_INTERVAL_MS` | 5000ms | 设备状态上报间隔 |
 | WaitingReconnect | 30s | BLE 断连保活 |

@@ -16,7 +16,7 @@
 - [硬件架构](#-硬件架构)
 - [功能特性](#-功能特性)
 - [软件架构](#-软件架构)
-- [BSD 告警算法](#-bsd-告警算法)
+- [BSD 数据透传](#-bsd-数据透传)
 - [BLE GATT 协议](#-ble-gatt-协议)
 - [快速开始](#-快速开始)
 - [构建与烧录](#-构建与烧录)
@@ -90,11 +90,9 @@
 ### 核心功能
 
 - 📡 **±40° 水平视角覆盖** — AT6010 雷达每秒 10 帧上报，最多 8 个目标同步追踪
-- 🎯 **盲区智能过滤** — 仅关注左右盲区角度范围（±15° ~ ±45°），匹配摩托车后侧方视野
-- ⚡ **多级告警** — NoAlert / Warning / Alert / Critical 四级，综合距离 + 靠近速度 + TTC 判定
-- 🔄 **去抖防误报** — 同一目标连续 2 帧确认才触发告警（~200ms）
-- 📱 **BLE 实时推送** — 摘要（1 字节状态）+ 详情（目标列表）双通道通知
-- 💡 **本地 LED 告警** — 微秒级响应，不依赖手机连接
+- 🔗 **原始数据透传** — 模块自带目标跟踪/滤波，固件不限角度/距离/速度，每帧全目标原样上报
+- 📱 **BLE 实时推送** — 摘要（1 字节左右有无目标）+ 详情（全目标列表）双通道通知
+- 💡 **状态 LED** — 仅指示雷达/充电/电量状态，告警判定完全交给手机 App
 - 🔋 **电池监测** — 电压 + 百分比 + 充放电状态, 5 秒周期上报
 
 ### 电源管理
@@ -122,7 +120,7 @@
 ```
 main (embassy executor 主线程)
 ├── softdevice_task        — BLE 协议栈事件循环 (sd.run)
-├── radar_receiver_task    — UART → 帧解析 → BSD 决策 → 结果投递
+├── radar_receiver_task    — UART → 帧解析 → BSD 透传 → 结果投递
 ├── led_task               — PWM 呼吸灯 (4 种模式, 3 级优先级)
 ├── radar_power_task       — GPIO 雷达电源开关控制
 ├── usb_serial_task        — CDC ACM 虚拟串口 (debug feature)
@@ -146,18 +144,14 @@ main (embassy executor 主线程)
        │
        ▼
 ┌─────────────────┐
-│ resolve_alert() │  角度过滤 → 距离分级 → 速度修正 → TTC 兜底 → 去抖
+│ BsdReport       │  全部目标原样透传（零裁剪）+ 左右标记
 └──────┬──────────┘
        │
        ▼
-┌────────────────┐
-│ BsdAlertResult  │  left_level, right_level, alerting_objects[]
-└───┬────────┬───┘
-    │        │
-    ▼        ▼
-  BLE        LED
-alert_status (1B)  本地 PWM 告警灯
-target_details (≤48B)   (微秒级响应)
+  BLE (每帧通知)
+alert_status (1B)   hi/lo-nibble = 左右有无目标
+target_details (≤33B)  [count, (range, angle, vel, id) × N]
+无 BSD 帧 >500ms → 主动 notify 清空 (status=0, count=0)
 device_status (5B / 5s)
 ```
 
@@ -167,7 +161,7 @@ device_status (5B / 5s)
 
 | 信号 | 类型 | 生产者 | 消费者 | 用途 |
 |------|------|--------|--------|------|
-| `BSD_RESULT_CHANNEL` | Channel\<16\> | radar task | data_producer | BSD 告警结果队列 |
+| `BSD_RESULT_CHANNEL` | Channel\<16\> | radar task | data_producer | BSD 透传帧队列 |
 | `RADAR_RESET_SIGNAL` | Signal\<()\> | BLE 连接 | radar task | 唤醒/重初始化雷达 |
 | `RADAR_DISCONNECT` | Signal\<()\> | BLE 断连 | radar task | 进入 30s 保活等待 |
 | `RADAR_POWER_CMD` | Signal\<bool\> | 主循环 + 手机 | power task | 雷达电源开关 |
@@ -206,68 +200,38 @@ device_status (5B / 5s)
 
 ---
 
-## 🎯 BSD 告警算法
+## 🎯 BSD 数据透传
 
-### 盲区定义
+### 设计原则
 
-```
-        正前方 (0°)
-            │
-    ┌───────┼───────┐
-    │       │       │
-    │  非盲区 │       │  角度在 ±15° 以内的目标不在盲区
-    │       │       │
-    ├─ ─ ─ ┼ ─ ─ ─ ┤  ← 15° 盲区边界
-左  │       │       │  右
-盲  │ 盲区   │  盲区  │  盲
-区  │       │       │  区
-    ├─ ─ ─ ┼ ─ ─ ─ ┤  ← 45° 盲区边界
-    │       │       │
-    │  后方  │       │
-    └───────┼───────┘
-```
+AT6010 模块内部已完成目标检测、跟踪与滤波（`obj_id` 跨帧稳定关联同一目标，
+未检测到目标时不输出帧）。因此固件**不再做距离/速度阈值判定和去抖**——重复
+滤波只会引入额外延迟，改为把每帧全部目标原样透传给手机，由 App 决定告警策略。
 
-| 参数 | 左盲区 | 右盲区 |
-|------|--------|--------|
-| 角度范围 | -45° ~ -15° | 15° ~ 45° |
-| 正前方 ±15° | ❌ 不在盲区（后视镜可见） | |
-| 正后方 | ❌ 不在盲区 | |
+**零裁剪**：固件不设任何角度/距离/速度范围，模块探测到多少目标就上报多少。
+左右标记按角度正负区分，并按安装朝向做镜像（`RADAR_FACES_REAR`，默认模块
+朝后安装）：正角度=模块右侧=**骑手左侧**，负角度=模块左侧=**骑手右侧**，
+0°=正后方不计侧。只用于 `alert_status` 和日志，不影响上报内容。
 
-### 告警决策矩阵
+**无目标清空**：模块仅在检测到目标时上报（协议 §3.4），没车时是静默的——
+若 App 只依赖 notify，会一直保留最后一次告警。因此固件在连续
+`BSD_CLEAR_TIMEOUT_MS`（500ms）收不到 BSD 帧时，会主动通知
+`alert_status=0` 和 `target_details` count=0，让 App 清除告警。
 
-算法综合 **距离** 和 **靠近速度** 两个维度，距离越近距离权重越高，距离越远速度权重越高。
+> 模块手册规格：刷新时间 100ms（10 帧/秒）、建立探测时间 5s（开机后模块建立
+> 目标跟踪所需时间）。固件透传的延迟上限就是模块的 100ms 刷新周期。
 
-```
-距离/速度决策:
-  < 2m (CRITICAL)        → Critical (无条件，贴车身)
-  2-5m (BLIND)           → 速度 > 2m/s  → Critical
-                            否则         → Warning
-  5-15m (NEAR)           → 速度 > 8m/s  → Alert
-                            速度 > 3m/s  → Warning
-                            否则         → NoAlert
-  15-30m (FAR)           → 速度 > 10m/s → Alert
-                            速度 > 5m/s  → Warning
-                            否则         → NoAlert
-  > 30m                  → NoAlert (忽略)
+### 固件职责
 
-TTC 兜底:
-  TTC = 距离(m) / 靠近速度(m/s) < 1.0s → Critical (无论距离多远)
+固件只做三件事：
 
-远离过滤:
-  目标远离(velocity < 0) 且 距离 > 5m → NoAlert (已超车，不报)
+1. 解码 AT6010 的 BSD 帧（TYPE=7）；
+2. 按角度正负（含安装朝向镜像）计算左右"有无目标"标记；
+3. 每帧把全部目标（不限角度/距离/速度）透传给手机，并打印 `info!` /
+   USB 串口日志，方便实测。
 
-去抖:
-  同一 obj_id 连续 2 帧检测到才触发 (≤2 → 过滤单帧噪点)
-```
-
-### 告警等级
-
-| 等级 | 值 | LED 效果 | App 显示 | 触发条件举例 |
-|------|----|---------|----------|-------------|
-| NoAlert | 0 | 正常呼吸 | 灰色常亮 | 无目标 / 目标距离远且慢 |
-| Warning | 1 | 正常呼吸 | 黄色 1000ms 闪烁 | 5m 内来车, 3m/s |
-| Alert | 2 | 正常呼吸 | 黄色 500ms 闪烁 | 15m 外来车, 10m/s |
-| Critical | 3 | 正常呼吸 | 红色 200ms 闪烁 | 贴车 <2m / TTC<1s |
+盲区范围、阈值、去抖、告警等级等策略**全部由手机 App 实现**——固件侧零裁剪，
+不降低模块探测能力，App 拿到的就是模块输出的完整目标列表。
 
 ---
 
@@ -296,8 +260,8 @@ TTC 兜底:
 
 | 特征值 | UUID | 属性 | 数据 | 说明 |
 |--------|------|------|------|------|
-| **Alert Status** | `...0001` | Read, Notify | `u8` | hi-nibble=左, lo-nibble=右 (0-3) |
-| **Target Details** | `...0002` | Notify | `≤48B` | 触发告警的目标列表 |
+| **Alert Status** | `...0001` | Read, Notify | `u8` | hi-nibble=左, lo-nibble=右 有无目标 (0/1) |
+| **Target Details** | `...0002` | Notify | `≤33B` | 每帧全部目标透传 |
 | **Device Status** | `...0003` | Read, Notify | `5B` | 电池+温度+状态标志 |
 | **Radar Power** | `...0005` | Read, Write | `u8` | 0=OFF, 1=ON (手机控制) |
 | **LED Test** | `...0006` | Read, Write | `u8` | 0=Off, 1=Full, 2=Breath, 3=Fast (debug only) |
@@ -310,20 +274,27 @@ TTC 兜底:
 ```
 Bit:  7  6  5  4  3  2  1  0
      [  left  ][  right ]
-     
-值:  0 = NoAlert (无告警)
-     1 = Warning (黄色慢闪)
-     2 = Alert   (黄色快闪)
-     3 = Critical (红色急闪)
+
+值:  0 = 该侧无目标
+     1 = 该侧有目标
 ```
 
-### Target Details 编码 (变长)
+左右按角度正负 + 安装朝向镜像判定：模块朝后安装（默认）时正角=骑手左侧、
+负角=骑手右侧，0°=正后方不计侧。该标记**不裁剪任何上报数据**，目标详情以
+`target_details` 为准（全目标零裁剪）。模块静默超过
+`BSD_CLEAR_TIMEOUT_MS` 时，固件会主动通知 `0x00` 让 App 清除告警。
+
+### Target Details 编码 (变长, 透传格式)
 
 ```
-[count: u8] [(range_m: i8, angle_deg: i8, velocity_ms: i8, obj_id: u8, level: u8, side: u8) × N]
+[count: u8] [(range_m: i8, angle_deg: i8, velocity_ms: i8, obj_id: u8) × N]
 
-每条记录 6 字节 × 最多 4 个目标 = 最大 1 + 24 = 25 字节
+每条记录 4 字节 × 最多 8 个目标 = 最大 1 + 32 = 33 字节
 ```
+
+目标由模块内部跟踪滤波后上报：`obj_id` 跨帧稳定（用于 App 跨帧关联同一目标）；
+角度正=模块右侧、负=模块左侧（模块朝后安装时，模块右侧=骑手左侧）；速度
+正=靠近、负=远离。App 按此自行实现盲区/告警逻辑。
 
 ### Device Status 编码 (5 字节)
 
@@ -405,8 +376,8 @@ probe-rs erase --chip nRF52840_xxAA --speed 10000
 1. 安装 **nRF Connect** (Android / iOS)
 2. 扫描设备, 找到 `MotoBSD`
 3. 连接后查看 Battery Service (0x180F) 电池百分比
-4. 查看自定义服务 `b1d30000-...` 下的 alert_status 实时变化
-5. 启用 alert_status 和 target_details 的 Notify，观察实时数据
+4. 启用自定义服务 `b1d30000-...` 下 alert_status 和 target_details 的 Notify
+5. 观察左右有无目标（alert_status）与全量目标列表（target_details）实时变化
 
 ---
 
@@ -418,7 +389,8 @@ probe-rs erase --chip nRF52840_xxAA --speed 10000
 # 构建 DFU 升级包
 ./dfu.sh release
 
-# 或手动:
+# 或手动（注意：application-version 必须比上一包更新，否则 Bootloader 会拒收；
+# dfu.sh 会自动取 0x100+git commit 数，手写时不要直接抄 0xFF）:
 cargo build --release
 cargo objcopy --release --bin moto_bsd -- -O ihex target/dfu_app.hex
 adafruit-nrfutil dfu genpkg \
@@ -430,7 +402,17 @@ adafruit-nrfutil dfu genpkg \
     target/dfu_update.zip
 ```
 
-手机使用 **nRF Connect** 或 **nRF Toolbox** → DFU 模式 → 选择 `dfu_update.zip` → 开始升级。
+### nRF Connect 操作步骤（BLE OTA）
+
+1. 连接 `MotoBSD`，在自定义服务 `b1d30000-...` 下找到 **DFU Trigger**（`...0007`），写入 `0x01` 进入 BLE OTA 模式（`0x02` 是 UF2 模式）
+2. 设备复位进入 Bootloader，BLE 连接自动断开
+3. 回到 nRF Connect **Scanner** 界面重新扫描，找到名为 **`DfuTarg`** 的设备（带 Secure DFU 服务 `0xFE59`）
+4. 点击设备行右侧的**上传箭头图标**，或长按设备行选择 **DFU**
+5. 选择 `target/dfu_update.zip` 开始升级
+
+> 提示：应用固件本身不广播 DFU 服务，所以 Scanner 里看不到 DFU 按钮是正常的——
+> 必须先执行第 1 步把设备踢进 Bootloader。写入 `0x01` 后仍找不到 `DfuTarg`
+> 时，用下方 USB 串口方式兜底。
 
 ### USB UF2 升级
 
@@ -539,7 +521,7 @@ moto-bsd/
 │   ├── ble/
 │   │   └── mod.rs             # BLE GATT 服务定义 (DIS + BAS + BSD)
 │   ├── bsd/
-│   │   ├── mod.rs             # BSD 告警决策引擎 (角度/距离/速度/TTC/去抖)
+│   │   ├── mod.rs             # BSD 透传 (全目标零裁剪 + 左右标记)
 │   │   └── config.rs          # 编译期配置常量 (阈值全覆盖)
 │   ├── radar/
 │   │   ├── mod.rs             # 雷达状态机 + UART 收发 + 电源控制
@@ -557,38 +539,12 @@ moto-bsd/
 
 所有告警阈值定义在 [src/bsd/config.rs](src/bsd/config.rs)，修改后重新编译即可。
 
-### 盲区范围
-
-| 参数 | 默认值 | 说明 |
-|------|--------|------|
-| `LEFT_BLIND_SPOT` | (-45°, -15°) | 左盲区角度范围 |
-| `RIGHT_BLIND_SPOT` | (15°, 45°) | 右盲区角度范围 |
-
-### 距离阈值
-
-| 参数 | 默认值 | 说明 |
-|------|--------|------|
-| `CRITICAL_RANGE_M` | 2m | 贴车身 — 无条件 Critical |
-| `BLIND_RANGE_M` | 5m | 盲区 — 有来车就报 |
-| `NEAR_RANGE_M` | 15m | 接近区 — 速度参与决策 |
-| `FAR_RANGE_M` | 30m | 感知区 — 只看高速逼近 |
-
-### 速度阈值
-
-| 参数 | 默认值 | 说明 |
-|------|--------|------|
-| `BLIND_FAST_MS` | 2 m/s | 盲区内 > 此速 → Critical |
-| `NEAR_FAST_MS` | 8 m/s | 接近区 > 此速 → Alert |
-| `NEAR_SLOW_MS` | 3 m/s | 接近区 > 此速 → Warning |
-| `FAR_FAST_MS` | 10 m/s | 感知区 > 此速 → Alert |
-| `FAR_SLOW_MS` | 5 m/s | 感知区 > 此速 → Warning |
-
 ### 系统参数
 
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
-| `TTC_CRITICAL_S` | 1.0s | TTC 小于此值 → Critical |
-| `MIN_CONSECUTIVE_DETECTIONS` | 2 帧 | 去抖连续帧数 |
+| `BSD_CLEAR_TIMEOUT_MS` | 500ms | 无 BSD 帧超时 → 主动通知清空 (status=0, count=0) |
+| `RADAR_FACES_REAR` | true | 模块朝后安装（默认）；朝前时改 false，左右自动镜像 |
 | `DEVICE_STATUS_INTERVAL_MS` | 5000ms | 设备状态上报间隔 |
 
 ---
@@ -727,10 +683,9 @@ OTA 升级失败会导致整砖。**解决**: `--dev-type 0x0052 --sd-req 0x0123
 ## 🗺️ 路线图
 
 - [x] BLE GATT 服务 (DIS + BAS + BSD)
-- [x] 四级告警 (NoAlert/Warning/Alert/Critical)
-- [x] 距离 × 速度决策矩阵
-- [x] TTC 碰撞时间兜底
-- [x] 目标去抖 (连续 N 帧确认)
+- [x] BSD 全量透传 (模块内部跟踪/滤波, 固件不设阈值)
+- [x] 左右有无目标标记 (alert_status, 角度正负 + 安装朝向镜像, 零裁剪)
+- [ ] App 端告警策略 (阈值/去抖/等级, 固件不再负责)
 - [x] 雷达状态机 (WaitReset → Init → Read → WaitingReconnect)
 - [x] BLE 断连 30s 保活
 - [x] BLE DFU OTA 升级

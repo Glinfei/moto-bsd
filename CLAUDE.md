@@ -27,8 +27,8 @@ Full development manual: [doc/DEVELOPMENT.md](doc/DEVELOPMENT.md)
 | `src/bin/moto_bsd.rs` | Main entry, task spawn, BLE loop |
 | `src/radar/mod.rs` | Radar state machine, UART, hold_alert(1s) |
 | `src/radar/frame.rs` | AT6010 0x5A frame parser |
-| `src/bsd/mod.rs` | Alert decision: angle zone → distance → velocity escalate → debounce(2 frames) |
-| `src/bsd/config.rs` | Thresholds: CRITICAL(2m), WARNING(5m), FAST_APPROACH(5m/s) |
+| `src/bsd/mod.rs` | BSD passthrough: all tracked objects (zero-crop) + left/right presence (angle sign) |
+| `src/bsd/config.rs` | Device status interval + BSD clear timeout (500ms) |
 | `src/ble/mod.rs` | GATT services (DIS + BAS + BSD custom) |
 | `src/signals.rs` | All cross-task Signal/Channel |
 | `src/device/mod.rs` | Battery (VDDHDIV5), USB detection, temperature (hardcoded) |

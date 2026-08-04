@@ -48,16 +48,13 @@ main (embassy executor thread)
 雷达 UART ──► FrameParser ──► BsdDetection
                                  │
                                  ▼
-                          resolve_alert()
+                          BsdReport (全目标零裁剪 + 左右标记)
                                  │
                                  ▼
-                          BsdAlertResult
-                       ┌─────┴──────┐
-                       ▼            ▼
-                BSD_RESULT_CH     left/right_level
-                (Channel<16>)     (无 hold，当前帧即结果)
-                       │
-                       ▼
+                          BSD_RESULT_CHANNEL
+                          (Channel<16>, 每帧一条)
+                                 │
+                                 ▼
                data_producer ──► BLE notify (alert_status, target_details)
                                   usb_log! → USB_LOG_CHANNEL → USB 串口
 ```
@@ -94,15 +91,34 @@ AT6010 协议 §3.4 明确："仅检测到目标才会输出"。因此无目标�
 
 BLE 断开不立即关雷达，等待 30s。如果期间手机重连，雷达无需重新初始化（节省 5s）。超时后才关闭电源。
 
-### 3. 告警保持：无（当前帧即结果）
+### 3. BSD 透传：固件不做决策
 
-当前实现不做告警保持：目标降级或消失后，下一帧即撤销告警（仅靠去抖防单帧噪点）。
-早期版本曾有 3s → 1s 的 hold，实测"车走了还在叫"，已移除；如需平滑帧间抖动可后续再加。
+AT6010 模块内部已完成目标跟踪（`obj_id` 跨帧稳定）与滤波，未检测到目标时不
+输出帧。固件不再做距离/速度阈值判定与去抖（早期版本的去抖/决策矩阵已移除，
+实测会引入 100~200ms 以上延迟且远端慢速目标被抑制），每帧全部目标原样透传给
+手机，告警策略由 App 实现。`obj_id` 即模块跟踪 ID，App 可据此做跨帧关联与
+自定义去抖。
 
-### 4. 去抖机制：连续 2 帧
+模块手册规格：刷新时间 100ms（10 帧/秒）、建立探测时间 5s（开机后模块建立
+目标跟踪所需时间，属于模块侧，固件无法消除）。
 
-同一 obj_id 连续出现 2 帧才触发告警。雷达的 track ID 用于跨帧关联同一目标。
+### 4. alert_status：左右标记（零裁剪）
 
+固件按角度正负 + 安装朝向镜像（`RADAR_FACES_REAR`）计算左右"有无目标"两个
+标记：模块朝后安装时正角=骑手左侧、负角=骑手右侧（0°=正后方不计侧），供
+`alert_status` 特征值和日志快速判断；标记不裁剪任何上报数据，全目标照发。
+
+> 模块手册未明确角度符号相对安装方向的定义，安装朝向（朝后/朝前）需按实物
+> 确认：让一人站在骑手左侧走动，若上报 `left=1` 则当前朝向配置正确，否则
+> 翻转 `RADAR_FACES_REAR`。
+
+### 5. 无目标清空：超时主动通知 0
+
+AT6010 仅在检测到目标时上报（协议 §3.4），无目标时静默——如果 App 只依赖
+notify，会一直保留最后一次告警。因此 data_producer 用 `select3` 增加一路
+清空定时器：连续 `BSD_CLEAR_TIMEOUT_MS`（500ms）未收到 BSD 帧，主动 notify
+`alert_status=0` 与 `target_details` count=0，随后挂起直到新目标帧到来或设备
+状态定时器触发（避免重复刷屏）。收到新帧后恢复逐帧上报。
 ### 5. USB 串口按需开启（`--features debug`）
 
 USB CDC ACM 串口由 `debug` feature 控制，**默认关闭**（固件更小，适合 OTA）。用途是**客户现场诊断**：
@@ -303,7 +319,7 @@ moto-bsd/
 │   ├── bin/moto_bsd.rs       # 主入口，任务编排
 │   ├── ble/mod.rs            # BLE GATT 服务定义
 │   ├── bsd/
-│   │   ├── mod.rs            # BSD 告警决策引擎
+│   │   ├── mod.rs            # BSD 透传（全目标零裁剪 + 左右标记）
 │   │   └── config.rs         # 盲区/距离/速度阈值
 │   ├── radar/
 │   │   ├── mod.rs            # 雷达状态机 + UART 收发

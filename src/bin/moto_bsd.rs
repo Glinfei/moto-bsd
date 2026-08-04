@@ -27,6 +27,7 @@ use embassy_nrf::saadc::{self, Saadc, VddhDiv5Input};
 use embassy_nrf::uarte::{Baudrate, Config as UarteConfig, Parity};
 use embassy_nrf::{self as _};
 use embassy_time::{Duration, Instant, Timer};
+use embassy_futures::select::{select3, Either3};
 use futures::future::{select, Either};
 use futures::pin_mut;
 use nrf_softdevice::ble::advertisement_builder::{
@@ -173,20 +174,35 @@ async fn data_producer(
     // `select` on every frame and never fire.
     let mut next_status = Instant::now()
         + Duration::from_millis(config::DEVICE_STATUS_INTERVAL_MS);
+    // BSD 清空超时：模块仅在检测到目标时上报（协议 §3.4），无目标时静默。
+    // 连续 BSD_CLEAR_TIMEOUT_MS 未收到 BSD 帧 → 主动通知 App 清空告警，
+    // 否则 App 会一直保留最后一次告警状态。
+    let mut last_bsd = Instant::now();
+    let mut clear_sent = false;
 
     loop {
         if let Some(ov) = RADAR_PHONE_OVERRIDE.try_take() {
             phone_override = ov;
         }
 
-        match select(
+        // 已清空过时不再重复调度清空定时器（避免空转/刷屏），等新帧或状态定时器。
+        let clear_deadline = if clear_sent {
+            next_status + Duration::from_secs(3600)
+        } else {
+            last_bsd + Duration::from_millis(config::BSD_CLEAR_TIMEOUT_MS)
+        };
+
+        match select3(
             BSD_RESULT_CHANNEL.receive(),
             Timer::at(next_status),
+            Timer::at(clear_deadline),
         ).await {
-            Either::Left((result, _timer)) => {
+            Either3::First(result) => {
                 send_bsd_notifications(server, conn, &result);
+                last_bsd = Instant::now();
+                clear_sent = false;
             }
-            Either::Right((_, _chan)) => {
+            Either3::Second(()) => {
                 next_status += Duration::from_millis(config::DEVICE_STATUS_INTERVAL_MS);
                 let radar_active = phone_override.unwrap_or(true);
                 if radar_active != last_radar_active {
@@ -196,29 +212,46 @@ async fn data_producer(
                 tick = tick.wrapping_add(1);
                 update_device_status(saadc, server, conn, radar_active, tick % 12 == 0).await;
             }
+            Either3::Third(()) => {
+                if !clear_sent {
+                    send_bsd_clear(server, conn);
+                    clear_sent = true;
+                }
+            }
         }
     }
 }
 
-fn send_bsd_notifications(server: &Server, conn: &Connection, result: &bsd::BsdAlertResult) {
-    let status = result.alert_status_byte();
+fn send_bsd_notifications(server: &Server, conn: &Connection, report: &bsd::BsdReport) {
+    let status = report.alert_status_byte();
     let _ = server.bsd.alert_status_notify(conn, &status);
-    if !result.alerting_objects.is_empty() {
-        let payload = result.to_notification_payload();
-        let _ = server.bsd.target_details_notify(conn, &payload);
+    let payload = report.to_notification_payload();
+    let _ = server.bsd.target_details_notify(conn, &payload);
+    // 透传日志：每一帧都打印全部目标，便于电脑实测。
+    info!("BSD: {} obj(s), left={}, right={}",
+        report.objects.len(),
+        report.left_present as u8,
+        report.right_present as u8,
+    );
+    usb_log!(INFO, "BSD: {} obj(s), left={}, right={}",
+        report.objects.len(),
+        report.left_present as u8,
+        report.right_present as u8,
+    );
+    for obj in report.objects.iter() {
+        info!("  #{} r={}m a={}° v={}m/s", obj.obj_id, obj.range_m, obj.angle_deg, obj.velocity_ms);
+        usb_log!(INFO, "  #{} r={}m a={}° v={}m/s", obj.obj_id, obj.range_m, obj.angle_deg, obj.velocity_ms);
     }
-    if result.left_level as u8 > 0 || result.right_level as u8 > 0 {
-        info!("BSD: {} obj(s), left={}, right={}",
-            result.alerting_objects.len(),
-            result.left_level as u8,
-            result.right_level as u8,
-        );
-        usb_log!(INFO, "BSD: {} obj(s), left={}, right={}",
-            result.alerting_objects.len(),
-            result.left_level as u8,
-            result.right_level as u8,
-        );
-    }
+}
+
+/// 模块静默（无目标）超时后，主动通知 App 清空告警状态。
+fn send_bsd_clear(server: &Server, conn: &Connection) {
+    let _ = server.bsd.alert_status_notify(conn, &0u8);
+    let mut empty: heapless::Vec<u8, 48> = heapless::Vec::new();
+    let _ = empty.push(0u8); // count=0
+    let _ = server.bsd.target_details_notify(conn, &empty);
+    info!("BSD: clear (no target)");
+    usb_log!(INFO, "BSD: clear (no target)");
 }
 
 async fn update_device_status(

@@ -61,7 +61,7 @@ pub struct BsdService {
     #[characteristic(uuid = "b1d30001-9e3f-4b1e-8a3e-7f2b1c3d5e7f", read, notify)]
     pub alert_status: u8,
 
-    /// Target details: variable-length packed BSD objects (up to 48B).
+    /// Target details: variable-length packed BSD objects (透传, up to 33B).
     #[characteristic(uuid = "b1d30002-9e3f-4b1e-8a3e-7f2b1c3d5e7f", notify)]
     pub target_details: heapless::Vec<u8, 48>,
 

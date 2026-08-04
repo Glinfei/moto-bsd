@@ -5,7 +5,7 @@
 //!
 //! Every signal has exactly ONE consumer — no races.
 
-use crate::bsd::BsdAlertResult;
+use crate::bsd::BsdReport;
 use crate::led::{LedMode, RadarLedState};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
@@ -13,8 +13,8 @@ use embassy_sync::signal::Signal;
 
 // ── Radar → BLE data pipeline ───────────────────────────────────────
 
-/// Radar BSD results → BLE producer.
-pub static BSD_RESULT_CHANNEL: Channel<CriticalSectionRawMutex, BsdAlertResult, 16> = Channel::new();
+/// Radar BSD frames (透传) → BLE producer.
+pub static BSD_RESULT_CHANNEL: Channel<CriticalSectionRawMutex, BsdReport, 16> = Channel::new();
 
 // ── Radar control ───────────────────────────────────────────────────
 
