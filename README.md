@@ -105,7 +105,7 @@
 
 ### 工程特性
 
-- 🦀 **纯 Rust 实现** — Embassy 异步框架, 零 `unsafe` 业务代码
+- 🦀 **纯 Rust 实现** — Embassy 异步框架, `unsafe` 仅限 SoftDevice FFI 与复位魔数写入
 - 🧩 **模块化架构** — 信号系统解耦, 每个 Signal 单一消费者
 - 🛡️ **健壮的状态机** — WaitReset → Init → Read → WaitingReconnect 闭环
 - 📦 **DFU OTA 升级** — BLE 无线固件更新 / USB UF2 拖拽升级
@@ -172,7 +172,7 @@ device_status (5B / 5s)
 | `RADAR_POWER_CMD` | Signal\<bool\> | 主循环 + 手机 | power task | 雷达电源开关 |
 | `RADAR_PHONE_OVERRIDE` | Signal\<Option\<bool\>\> | GATT write | data_producer | 手机强制控制 |
 | `RADAR_LED_STATE` | Signal\<RadarLedState\> | radar task | led_task | 雷达状态 → 灯效 |
-| `BATTERY_FULL` | Signal\<bool\> | data_producer | led_task | 满电 → 常亮 |
+| `USB_CHARGING` | Signal\<bool\> | data_producer | led_task | 充电中 (USB + <100%) → 常亮 |
 | `BATTERY_LOW` | Signal\<bool\> | data_producer | led_task | 低电量 → 快闪 |
 | `LED_MODE` | Signal\<LedMode\> | 手机 (debug) | led_task | LED 手动覆盖 |
 | `USB_LOG_CHANNEL` | Channel\<16\> | usb_log! 宏 | usb_serial_task | USB 串口日志 |
@@ -302,6 +302,7 @@ TTC 兜底:
 | **LED Test** | `...0006` | Read, Write | `u8` | 0=Off, 1=Full, 2=Breath, 3=Fast (debug only) |
 | **DFU Trigger** | `...0007` | Write | `u8` | 0x01=OTA模式, 0x02=UF2模式 |
 | **System Reset** | `...0008` | Write | `u8` | 任意值触发 MCU 复位 |
+| **Device Name** | `...0009` | Read, Write | `≤20B UTF-8` | 读写设备名称，重连后广播生效 |
 
 ### Alert Status 编码 (1 字节)
 
@@ -365,8 +366,11 @@ sudo apt install gcc-arm-none-eabi
 ### 本地构建
 
 ```bash
-# Debug 构建 (含 USB 串口日志)
+# Debug 构建
 cargo build
+
+# 需要 USB 串口日志时（使固件体积增大 ~29KB，可能影响 OTA DFU）
+cargo build --features debug
 
 # Release 构建 (体积优化, 无 USB)
 cargo build --release
@@ -590,16 +594,16 @@ moto-bsd/
 
 ## 💡 LED 状态说明
 
-优先级: **Debug 覆盖 > 电池满电 > 雷达状态**
+优先级: **Debug 覆盖 > USB 充电 > 雷达状态**
 
-| 雷达状态 | 电池状态 | LED 效果 |
-|----------|----------|----------|
-| Off | 任意 | 💡 灭 |
-| Ok | 未满/未充电 | 💡 呼吸 (正弦波, 1.6s 周期) |
-| Ok | 满 (USB + 100%) | 💡 常亮 |
-| Ok | 电量 < 20% | 💡 快呼吸 (0.8s 周期) |
-| Error | 任意 | 💡 快闪 (200ms ON/OFF, 2.5Hz) |
-| Debug | 任意 | 💡 手机控制 (led_test 特征值) |
+| 充电状态 | 雷达状态 | 电池状态 | LED 效果 |
+|----------|----------|----------|----------|
+| 充电中 (USB + <100%) | **任意** | 任意 | 💡 **常亮** — 最高优先级（Debug 除外） |
+| 未充电/已满 | Off | 任意 | 💡 灭 |
+| 未充电/已满 | Ok | ≥20% | 💡 呼吸 (正弦波, 1.6s 周期) |
+| 未充电/已满 | Ok | <20% | 💡 快呼吸 (0.8s 周期) |
+| 未充电/已满 | Error | 任意 | 💡 快闪 (200ms ON/OFF, 2.5Hz) |
+| Debug | 任意 | 任意 | 💡 手机控制 (led_test 特征值) |
 
 ---
 
@@ -714,12 +718,14 @@ OTA 升级失败会导致整砖。**解决**: `--dev-type 0x0052 --sd-req 0x0123
 - [x] 电池电压监测 (SAADC + EMA + 分段线性 SOC)
 - [x] PWM LED 呼吸灯
 - [x] 手机远程控制雷达开关
+- [x] 手机修改设备名称 (BLE 特征值 + Flash 持久化)
+- [x] 配置持久化到 Flash
+- [x] USB 充电状态指示灯 (最高优先级)
 - [ ] 外接温度传感器 (I2C/热敏电阻)
 - [ ] 双区 Bootloader (DUALBANK_FW=1, DFU 失败自动回退)
 - [ ] BLE 阈值远程配置 (App 改参数无需刷固件)
 - [ ] 蜂鸣器/振动马达告警
 - [ ] 低功耗深度睡眠优化
-- [ ] 配置持久化到 Flash
 - [ ] 多连接支持 (手机 + 仪表盘)
 - [ ] BLE 配对加密
 - [ ] iOS / Android 示例 App

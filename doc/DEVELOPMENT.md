@@ -54,8 +54,8 @@ main (embassy executor thread)
                           BsdAlertResult
                        ┌─────┴──────┐
                        ▼            ▼
-                BSD_RESULT_CH     hold_alert (1s)
-                (Channel<16>)     left/right_level
+                BSD_RESULT_CH     left/right_level
+                (Channel<16>)     (无 hold，当前帧即结果)
                        │
                        ▼
                data_producer ──► BLE notify (alert_status, target_details)
@@ -72,8 +72,10 @@ main (embassy executor thread)
 | RADAR_RESET_SIGNAL | main (BLE 连接) | radar task | 唤醒/重初始化雷达 |
 | RADAR_DISCONNECT | main (BLE 断开) | radar task | 进入 30s 优雅等待 |
 | RADAR_POWER_CMD | main + phone | radar_power_task | 雷达电源开关 |
+| RADAR_PHONE_OVERRIDE | phone (GATT write) | data_producer | 手机强制开关（重连时清除） |
 | RADAR_LED_STATE | radar task | led_task | LED 模式 |
-| BATTERY_FULL/LOW | data_producer | led_task | 电池状态 LED |
+| USB_CHARGING | data_producer | led_task | 充电中 (USB + <100%) → 常亮 |
+| BATTERY_LOW | data_producer | led_task | 低电量 → 快呼吸 |
 | LED_MODE | phone (debug) | led_task | LED 手动控制 |
 | USB_LOG_CHANNEL | usb_log! 宏 | usb_serial_task | USB 串口日志 |
 
@@ -92,17 +94,19 @@ AT6010 协议 §3.4 明确："仅检测到目标才会输出"。因此无目标�
 
 BLE 断开不立即关雷达，等待 30s。如果期间手机重连，雷达无需重新初始化（节省 5s）。超时后才关闭电源。
 
-### 3. 告警 Hold 时间：1 秒
+### 3. 告警保持：无（当前帧即结果）
 
-目标消失后告警保持 1 秒（100ms 刷新 = 10 帧窗口）。足够平滑帧间抖动，又不会让人感觉"车走了还在叫"。早期版本用 3 秒，实测过长。
+当前实现不做告警保持：目标降级或消失后，下一帧即撤销告警（仅靠去抖防单帧噪点）。
+早期版本曾有 3s → 1s 的 hold，实测"车走了还在叫"，已移除；如需平滑帧间抖动可后续再加。
 
 ### 4. 去抖机制：连续 2 帧
 
 同一 obj_id 连续出现 2 帧才触发告警。雷达的 track ID 用于跨帧关联同一目标。
 
-### 5. USB 串口默认开启
+### 5. USB 串口按需开启（`--features debug`）
 
-USB CDC ACM 串口作为 `debug` default feature 存在。用途是**客户现场诊断**：当 BLE 出问题时，插 USB 看设备内部状态。未插 USB 时外设不枚举，无额外功耗。
+USB CDC ACM 串口由 `debug` feature 控制，**默认关闭**（固件更小，适合 OTA）。用途是**客户现场诊断**：
+当 BLE 出问题时，`cargo build --features debug` 后插 USB 看设备内部状态。未插 USB 时外设不枚举，无额外功耗。
 
 ---
 
@@ -317,12 +321,12 @@ moto-bsd/
 |---------|------|------|
 | nrf52840 | ON | 芯片型号 |
 | ble-gatt-server | ON | BLE GATT 服务 |
-| debug | ON | USB CDC ACM 串口 + 日志 |
+| debug | OFF | USB CDC ACM 串口 + 日志（`--features debug`） |
 | ble-central | OFF | 中心设备模式（不支持） |
 | ble-sec | OFF | BLE 安全配对（未启用） |
 | ble-l2cap | OFF | L2CAP 层（未启用） |
 
-去掉 debug 编译：`cargo build --no-default-features --features "ble-gatt-server,nrf52840"`
+默认构建即不含 debug：`cargo build`；显式指定：`cargo build --no-default-features --features "ble-gatt-server,nrf52840"`
 
 ---
 

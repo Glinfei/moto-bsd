@@ -227,10 +227,13 @@ def build_command(cmd: int, params: bytes = b"") -> bytes:
     data.append(cmd)
     data.append(len(params))
     data.extend(params)
-    # Checksum
-    check = sum(data) & 0xFF
-    data.append(check)
-    data.append(0x00)  # padding
+    # Checksum: 16-bit little-endian sum of all preceding bytes.
+    # (Protocol: Check Code = Head + Payload sum, transmitted lo then hi.
+    #  A single byte is only correct for sums < 0x100 — `enable`, `version`
+    #  and `set baud` all exceed that.)
+    check = sum(data)
+    data.append(check & 0xFF)
+    data.append((check >> 8) & 0xFF)
     return bytes(data)
 
 

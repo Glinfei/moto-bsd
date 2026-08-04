@@ -19,7 +19,6 @@ nrf52840 = [
     "embassy-nrf/nrf52840",
     "nrf-softdevice/nrf52840",
     "nrf-softdevice/s140",
-    "dep:nrf-softdevice-s140",
 ]
 
 [dependencies]
@@ -28,6 +27,7 @@ embassy-time = { version = "0.4.0", features = ["defmt", "defmt-timestamp-uptime
 embassy-nrf = { version = "0.3.0", features = ["defmt", "gpiote", "time-driver-rtc1", "nfc-pins-as-gpio"] }
 embassy-sync = { version = "0.6.0", features = ["defmt"] }
 embedded-io-async = "0.6.1"
+embedded-storage-async = "0.4.1"
 cortex-m = "0.7"
 cortex-m-rt = "0.7.3"
 defmt = "1"
@@ -40,8 +40,6 @@ static_cell = "2"
 nrf-pac = "0.1.0"
 embassy-usb = { version = "0.4.0", optional = true, features = ["defmt"] }
 embassy-futures = { version = "0.1.0", optional = true }
-
-nrf-softdevice-s140 = { version = "0.1.1", path = "../nrf-softdevice/nrf-softdevice-s140", optional = true }
 
 [[bin]]
 name = "moto_bsd"

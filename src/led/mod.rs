@@ -3,11 +3,10 @@
 
 //! Status LED — PWM breathing on P0.15 (active-low).
 //!
-//! Priority: debug LED_MODE > battery_full > radar_state.
-//! Radar task writes RADAR_LED_STATE. data_producer writes BATTERY_FULL.
+//! Priority: debug LED_MODE > USB_CHARGING > radar_state > BATTERY_LOW.
 
 use defmt::info;
-use crate::signals::{RADAR_LED_STATE, BATTERY_FULL, BATTERY_LOW, LED_MODE};
+use crate::signals::{RADAR_LED_STATE, USB_CHARGING, BATTERY_LOW, LED_MODE};
 use embassy_nrf::pwm::{Prescaler, SimplePwm};
 use embassy_time::{Duration, Timer};
 
@@ -35,7 +34,7 @@ pub async fn led_task(p: embassy_nrf::peripherals::P0_15, pw: embassy_nrf::perip
     pwm.set_max_duty(TOP);
 
     let mut radar = RadarLedState::Off;
-    let mut full = false;
+    let mut charging = false;
     let mut low = false;
     let mut step = 0usize;
     pwm.set_duty(0, TOP); // off
@@ -55,10 +54,10 @@ pub async fn led_task(p: embassy_nrf::peripherals::P0_15, pw: embassy_nrf::perip
         }
         // 2. Poll signals.
         if let Some(s) = RADAR_LED_STATE.try_take() { radar = s; step = 0; }
-        if let Some(b) = BATTERY_FULL.try_take() { full = b; }
+        if let Some(b) = USB_CHARGING.try_take() { charging = b; }
         if let Some(b) = BATTERY_LOW.try_take() { low = b; }
         // 3. Act.
-        if full && radar != RadarLedState::Off {
+        if charging {
             pwm.set_duty(0, 0); // steady on
             Timer::after(Duration::from_secs(1)).await;
         } else {

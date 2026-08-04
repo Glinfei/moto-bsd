@@ -4,6 +4,7 @@
 #![no_std]
 
 pub mod bsd;
+pub mod config_store;
 pub mod device;
 pub mod error;
 pub mod led;

@@ -14,7 +14,8 @@
 #![no_std]
 #![no_main]
 
-use core::mem;
+use core::cell::RefCell;
+use core::pin::Pin;
 use defmt::{info, unwrap};
 use defmt_rtt as _;
 use embassy_executor::Spawner;
@@ -25,21 +26,23 @@ use embassy_nrf::peripherals::{SAADC, UARTE0};
 use embassy_nrf::saadc::{self, Saadc, VddhDiv5Input};
 use embassy_nrf::uarte::{Baudrate, Config as UarteConfig, Parity};
 use embassy_nrf::{self as _};
-use embassy_time::{Duration, Timer};
+use embassy_time::{Duration, Instant, Timer};
 use futures::future::{select, Either};
 use futures::pin_mut;
 use nrf_softdevice::ble::advertisement_builder::{
     Flag, LegacyAdvertisementBuilder, LegacyAdvertisementPayload, ServiceList,
 };
+use nrf_softdevice::ble::SecurityMode;
 use nrf_softdevice::ble::{gatt_server, peripheral, Connection};
-use nrf_softdevice::{raw, Softdevice};
+use nrf_softdevice::{raw, Flash, Softdevice};
 use panic_probe as _;
 
 use moto_bsd::ble::{BatteryServiceEvent, BSD_SERVICE_UUID, BsdServiceEvent, Server, ServerEvent};
 use moto_bsd::bsd::{self, config};
+use moto_bsd::config_store::{self, StoredConfig};
 use moto_bsd::device;
 use moto_bsd::led::{self, LedMode, RadarLedState};
-use moto_bsd::signals::{BATTERY_FULL, BATTERY_LOW, BSD_RESULT_CHANNEL, LED_MODE, RADAR_DISCONNECT, RADAR_LED_STATE, RADAR_PHONE_OVERRIDE, RADAR_POWER_CMD, RADAR_RESET_SIGNAL};
+use moto_bsd::signals::{USB_CHARGING, BATTERY_LOW, BSD_RESULT_CHANNEL, LED_MODE, RADAR_DISCONNECT, RADAR_LED_STATE, RADAR_PHONE_OVERRIDE, RADAR_POWER_CMD, RADAR_RESET_SIGNAL};
 #[cfg(feature = "debug")]
 use moto_bsd::signals::USB_LOG_CHANNEL;
 use moto_bsd::radar::{self, radar_receiver_task};
@@ -143,6 +146,7 @@ async fn usb_serial_task(driver: Driver<'static, USBD, &'static SoftwareVbusDete
                     class.read_packet(&mut buf),
                 ).await {
                     Ok(Ok(n)) => { let _ = class.write_packet(&buf[..n]).await; }
+                    Ok(Err(_)) => break, // USB disconnected — re-enter wait_connection
                     _ => {}
                 }
                 embassy_time::Timer::after(embassy_time::Duration::from_millis(10)).await;
@@ -162,6 +166,14 @@ async fn data_producer(
     let mut last_radar_active = false;
     let mut tick: u8 = 0;
 
+    // Absolute deadline for periodic device-status updates. Anchoring to an
+    // absolute Instant (instead of a per-iteration Timer) guarantees the
+    // update still runs every DEVICE_STATUS_INTERVAL_MS while BSD frames
+    // arrive continuously — a per-iteration timer would be dropped by
+    // `select` on every frame and never fire.
+    let mut next_status = Instant::now()
+        + Duration::from_millis(config::DEVICE_STATUS_INTERVAL_MS);
+
     loop {
         if let Some(ov) = RADAR_PHONE_OVERRIDE.try_take() {
             phone_override = ov;
@@ -169,12 +181,13 @@ async fn data_producer(
 
         match select(
             BSD_RESULT_CHANNEL.receive(),
-            Timer::after(Duration::from_millis(config::DEVICE_STATUS_INTERVAL_MS)),
+            Timer::at(next_status),
         ).await {
             Either::Left((result, _timer)) => {
                 send_bsd_notifications(server, conn, &result);
             }
             Either::Right((_, _chan)) => {
+                next_status += Duration::from_millis(config::DEVICE_STATUS_INTERVAL_MS);
                 let radar_active = phone_override.unwrap_or(true);
                 if radar_active != last_radar_active {
                     let _ = server.bsd.radar_power_set(&(radar_active as u8));
@@ -216,9 +229,9 @@ async fn update_device_status(
     log_battery: bool,
 ) {
     let status = device::build_device_status(saadc, radar_active, log_battery).await;
-    let full = device::is_usb_connected() && status.batt_pct >= 100;
+    let charging = device::is_usb_connected() && status.batt_pct < 100;
     let low = status.batt_pct < 20;
-    BATTERY_FULL.signal(full);
+    USB_CHARGING.signal(charging);
     BATTERY_LOW.signal(low);
     let _ = server.bas.battery_level_set(&status.batt_pct);
     let _ = server.bas.battery_level_notify(conn, &status.batt_pct);
@@ -283,9 +296,9 @@ async fn main(spawner: Spawner) {
             _bitfield_1: raw::ble_gap_cfg_role_count_t::new_bitfield_1(0),
         }),
         gap_device_name: Some(raw::ble_gap_cfg_device_name_t {
-            p_value: b"MotoBSD" as *const u8 as _,
-            current_len: 7, max_len: 7,
-            write_perm: unsafe { mem::zeroed() },
+            p_value: DEV_NAME.as_ptr() as *mut u8,
+            current_len: DEV_NAME.len() as u16, max_len: 20,
+            write_perm: SecurityMode::Open.into_raw(),
             _bitfield_1: raw::ble_gap_cfg_device_name_t::new_bitfield_1(
                 raw::BLE_GATTS_VLOC_STACK as u8,
             ),
@@ -300,6 +313,50 @@ async fn main(spawner: Spawner) {
     const SN: &str = match option_env!("MOTO_BSD_SN") { Some(v) => v, None => "00000001" };
     const HW: &str = match option_env!("MOTO_BSD_HW_VER") { Some(v) => v, None => "1.0.0" };
     const SW: &str = match option_env!("MOTO_BSD_SW_VER") { Some(v) => v, None => "1.1.0" };
+    const DEV_NAME: &str = match option_env!("MOTO_BSD_NAME") { Some(v) => v, None => "MotoBSD" };
+
+    // ── Runtime device configuration ─────────────────────────────────
+
+    /// Mutable device configuration shared between GATT callbacks and
+    /// the advertising loop.  `RefCell` provides interior mutability;
+    /// all accesses happen on the main executor thread so no locking
+    /// is needed.
+    struct DeviceConfig {
+        /// Persistent device name (max 20 bytes UTF-8).
+        name: RefCell<heapless::String<20>>,
+        /// `true` when the name has changed and needs a flash write.
+        dirty: RefCell<bool>,
+    }
+
+    static DEVICE_CFG: StaticCell<DeviceConfig> = StaticCell::new();
+
+    // Helpers that operate on the config via the `&'static` reference
+    // we receive from `StaticCell::init`.  They are defined inline
+    // inside `main` so they can capture `cfg`.
+
+    /// Update the SoftDevice GAP device name and the local cache.
+    /// Returns `true` on success.
+    fn set_device_name_sd(
+        cfg: &DeviceConfig,
+        name: &heapless::String<20>,
+    ) -> bool {
+        let perm = SecurityMode::Open.into_raw();
+        let ret = unsafe {
+            raw::sd_ble_gap_device_name_set(
+                &perm as *const _,
+                name.as_bytes().as_ptr(),
+                name.as_bytes().len() as u16,
+            )
+        };
+        if ret == 0 {
+            cfg.name.borrow_mut().clear();
+            let _ = cfg.name.borrow_mut().push_str(name.as_str());
+            true
+        } else {
+            info!("sd_ble_gap_device_name_set failed: {:x}", ret as u32);
+            false
+        }
+    }
 
     macro_rules! set_str {
         ($method:ident, $val:expr, $n:literal) => {
@@ -313,6 +370,33 @@ async fn main(spawner: Spawner) {
     set_str!(serial_number_set, SN, 16);
     set_str!(hardware_revision_set, HW, 8);
     set_str!(firmware_revision_set, SW, 8);
+
+    // --- Persistent config: try flash first, fall back to env default ---
+    let mut flash = Flash::take(sd);
+    let dev_cfg: &'static DeviceConfig = {
+        let mut f = Pin::new(&mut flash);
+        let stored = config_store::load_config(&mut f, DEV_NAME).await
+            .unwrap_or_else(|_| StoredConfig::default_with(DEV_NAME));
+        info!("Config: device_name={}", stored.device_name.as_str());
+        // Set GATT characteristic initial value.
+        let _ = server.bsd.device_name_set(&stored.device_name);
+        // Init runtime config — returns &'static shared reference.
+        DEVICE_CFG.init(DeviceConfig {
+            name: RefCell::new(stored.device_name),
+            dirty: RefCell::new(false),
+        })
+    };
+
+    // Keep the SoftDevice GAP name in sync with the persisted config. The
+    // ADV scan response already uses `dev_cfg.name`, but the GAP name must be
+    // re-applied to the stack after every reboot (it was initialised from
+    // DEV_NAME, not from flash).
+    {
+        let boot_name = dev_cfg.name.borrow().clone();
+        if set_device_name_sd(dev_cfg, &boot_name) {
+            info!("GAP name synced: {}", boot_name.as_str());
+        }
+    }
 
     // --- Init VBUS detect (before spawn — softdevice callback depends on it) ---
     #[cfg(feature = "debug")]
@@ -347,20 +431,36 @@ async fn main(spawner: Spawner) {
         usb_log!(INFO, "Self-check: {}mV {}% USB={} sw={}", batt_mv, batt_pct, usb, SW);
     }
 
-    // --- Advertising data ---
-    static ADV_DATA: LegacyAdvertisementPayload = LegacyAdvertisementBuilder::new()
-        .flags(&[Flag::GeneralDiscovery, Flag::LE_Only])
-        .services_128(ServiceList::Complete, &[BSD_SERVICE_UUID])
-        .full_name("MotoBSD")
-        .build();
-    static SCAN_DATA: [u8; 0] = [];
+    /// Build advertisement data (ADV_IND — no name, only service UUID).
+    fn build_adv_data() -> LegacyAdvertisementPayload {
+        LegacyAdvertisementBuilder::new()
+            .flags(&[Flag::GeneralDiscovery, Flag::LE_Only])
+            .services_128(ServiceList::Complete, &[BSD_SERVICE_UUID])
+            .build()
+    }
+
+    /// Build scan response data (SCAN_RSP — carries the complete device name).
+    /// Returns (buffer, used_length) for use as `scan_data: &buf[..len]`.
+    fn build_scan_data(buf: &mut [u8; 31], cfg: &'static DeviceConfig) -> usize {
+        let name = cfg.name.borrow();
+        let name_bytes = name.as_bytes();
+        // AD structure: [length (1B)][type=0x09 (1B)][name bytes...]
+        let ad_len = 1 + name_bytes.len(); // type byte + name
+        buf[0] = ad_len as u8;
+        buf[1] = 0x09; // Complete Local Name
+        buf[2..2 + name_bytes.len()].copy_from_slice(name_bytes);
+        2 + name_bytes.len() // total used bytes
+    }
 
     // --- Main connection loop ---
     info!("Starting advertising (radar OFF)...");
     loop {
+        let adv_data = build_adv_data();
+        let mut scan_buf = [0u8; 31];
+        let scan_len = build_scan_data(&mut scan_buf, dev_cfg);
         let adv = peripheral::ConnectableAdvertisement::ScannableUndirected {
-            adv_data: &ADV_DATA,
-            scan_data: &SCAN_DATA,
+            adv_data: &adv_data,
+            scan_data: &scan_buf[..scan_len],
         };
         info!("Waiting for connection...");
         let conn = unwrap!(peripheral::advertise_connectable(sd, adv, &peripheral::Config::default()).await);
@@ -372,6 +472,11 @@ async fn main(spawner: Spawner) {
         RADAR_POWER_CMD.signal(true);
         RADAR_DISCONNECT.reset(); // clear any stale disconnect
         RADAR_RESET_SIGNAL.signal(());
+        // A fresh connection starts in auto mode: clear any phone override
+        // left over from a previous session, and make the GATT radar_power
+        // value reflect the physical ON state set above.
+        RADAR_PHONE_OVERRIDE.reset();
+        let _ = server.bsd.radar_power_set(&1);
 
         let data_fut = data_producer(&server, &conn, &mut saadc);
         let gatt_fut = gatt_server::run(&conn, &server, |e| match e {
@@ -429,6 +534,17 @@ async fn main(spawner: Spawner) {
                     usb_log!(INFO, "Phone: system reset — rebooting");
                     cortex_m::peripheral::SCB::sys_reset();
                 }
+                BsdServiceEvent::DeviceNameWrite(name) => {
+                    info!("Phone renamed device: {}", name.as_str());
+                    usb_log!(INFO, "Phone renamed: {}", name.as_str());
+                    if set_device_name_sd(dev_cfg, &name) {
+                        *dev_cfg.dirty.borrow_mut() = true;
+                        let _ = server.bsd.device_name_set(&name);
+                        info!("Device name updated OK (persist on disconnect)");
+                    } else {
+                        info!("Device name set FAILED — read back to verify");
+                    }
+                }
                 BsdServiceEvent::LedTestWrite(val) => {
                     if cfg!(feature = "debug") {
                         let mode = match val {
@@ -457,8 +573,19 @@ async fn main(spawner: Spawner) {
             };
         }
 
-        // BLE disconnected: keep radar alive for fast reconnect.
+        // BLE disconnected: persist config if dirty, then keep radar alive.
         usb_log!(INFO, "Disconnected");
+        let dirty = *dev_cfg.dirty.borrow();
+        if dirty {
+            let name = dev_cfg.name.borrow().clone();
+            let mut f = Pin::new(&mut flash);
+            if config_store::save_config(&mut f, name.as_str()).await.is_ok() {
+                info!("Config persisted to flash");
+                *dev_cfg.dirty.borrow_mut() = false;
+            } else {
+                info!("Config persist FAILED — will retry next disconnect");
+            }
+        }
         RADAR_DISCONNECT.signal(()); // notify radar task
         info!("Disconnected — re-advertising...");
     }

@@ -5,16 +5,10 @@ all: build
 build:
 	cargo build --release
 
-dfu: build
-	arm-none-eabi-objcopy -O binary \
-		target/thumbv7em-none-eabihf/release/moto_bsd \
-		target/thumbv7em-none-eabihf/release/moto_bsd.bin
-	nrfutil pkg generate \
-		--hw-version 52 \
-		--sd-req 0x0100 \
-		--application target/thumbv7em-none-eabihf/release/moto_bsd.bin \
-		$(DFU_ZIP)
-	@echo "DFU package: $(DFU_ZIP)"
+# Delegate to dfu.sh: it uses the correct DFU parameters (sd-req 0x0123 for
+# S140 7.3.0) instead of the stale inline recipe.
+dfu:
+	./dfu.sh
 
 clean:
 	cargo clean

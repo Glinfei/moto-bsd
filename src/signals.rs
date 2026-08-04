@@ -38,8 +38,9 @@ pub static RADAR_PHONE_OVERRIDE: Signal<CriticalSectionRawMutex, Option<bool>> =
 /// Radar state → LED. Consumer: led_task.
 pub static RADAR_LED_STATE: Signal<CriticalSectionRawMutex, RadarLedState> = Signal::new();
 
-/// Battery full (USB + 100 %) → LED steady on. Consumer: led_task.
-pub static BATTERY_FULL: Signal<CriticalSectionRawMutex, bool> = Signal::new();
+/// USB charging (USB plugged AND battery < 100 %) → LED steady on.
+/// Goes false when fully charged or USB unplugged. Consumer: led_task.
+pub static USB_CHARGING: Signal<CriticalSectionRawMutex, bool> = Signal::new();
 
 /// Battery critically low (< 20 %) → LED fast breathing. Consumer: led_task.
 pub static BATTERY_LOW: Signal<CriticalSectionRawMutex, bool> = Signal::new();

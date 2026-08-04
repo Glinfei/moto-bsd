@@ -6,10 +6,15 @@
 //!   - 0x180F Battery Service (standard)
 //!   - b1d30000-... Moto-BSD Service (custom)
 
-/// 128-bit UUID for the custom Moto-BSD service (big-endian, as used in advertisements).
+/// 128-bit UUID for the custom Moto-BSD service.
+///
+/// Stored in the little-endian wire byte order required by the BLE
+/// advertisement format (and by nrf-softdevice's `services_128` /
+/// `Uuid::new_128`). It corresponds to the canonical UUID
+/// `b1d30000-9e3f-4b1e-8a3e-7f2b1c3d5e7f`.
 pub const BSD_SERVICE_UUID: [u8; 16] = [
-    0xb1, 0xd3, 0x00, 0x00, 0x9e, 0x3f, 0x4b, 0x1e,
-    0x8a, 0x3e, 0x7f, 0x2b, 0x1c, 0x3d, 0x5e, 0x7f,
+    0x7f, 0x5e, 0x3d, 0x1c, 0x2b, 0x7f, 0x3e, 0x8a,
+    0x1e, 0x4b, 0x3f, 0x9e, 0x00, 0x00, 0xd3, 0xb1,
 ];
 
 // ── Standard: Device Information Service (0x180A) ──────────────────
@@ -50,7 +55,8 @@ pub struct BatteryService {
 
 #[nrf_softdevice::gatt_service(uuid = "b1d30000-9e3f-4b1e-8a3e-7f2b1c3d5e7f")]
 pub struct BsdService {
-    /// Combined alert: hi-nibble=left(0/1/2), lo-nibble=right(0/1/2).
+    /// Combined alert: hi-nibble=left, lo-nibble=right
+    /// (0=NoAlert, 1=Warning, 2=Alert, 3=Critical).
     #[characteristic(uuid = "b1d30001-9e3f-4b1e-8a3e-7f2b1c3d5e7f", read, notify)]
     pub alert_status: u8,
 
@@ -78,6 +84,10 @@ pub struct BsdService {
     /// Write any value to reset MCU (full system reset, back to application).
     #[characteristic(uuid = "b1d30008-9e3f-4b1e-8a3e-7f2b1c3d5e7f", write)]
     pub system_reset: u8,
+
+    /// Device name: up to 20 bytes UTF-8. Read current / write to rename.
+    #[characteristic(uuid = "b1d30009-9e3f-4b1e-8a3e-7f2b1c3d5e7f", read, write)]
+    pub device_name: heapless::String<20>,
 }
 
 // ── Combined Server ─────────────────────────────────────────────────

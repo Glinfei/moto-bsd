@@ -16,8 +16,8 @@ adafruit-nrfutil dfu genpkg \
     --application target/dfu_app.hex \
     target/dfu_update.zip
 
-UF2CONV="/home/glf/wkspace/nrf52840-embassy-blinky/uf2conv.py"
-if [ -f "$UF2CONV" ]; then
+UF2CONV="${UF2CONV:-uf2conv.py}"
+if command -v "$UF2CONV" >/dev/null 2>&1 || [ -f "$UF2CONV" ]; then
     python3 "$UF2CONV" target/dfu_app.hex -c -f 0xADA52840 -o target/dfu_app.uf2
 fi
 

@@ -215,6 +215,10 @@ impl Context {
                 self.state = State::WaitReset;
                 return self;
             }
+            // The radar stays powered during the grace period and keeps
+            // streaming, so periodically drain the UART to avoid overflowing
+            // the 2 KB RX buffer at 921600 baud in busy traffic.
+            self.drain().await;
             Timer::after(Duration::from_millis(500)).await;
         }
     }
