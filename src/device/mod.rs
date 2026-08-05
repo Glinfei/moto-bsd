@@ -13,6 +13,7 @@ use crate::error::{LogError, SystemError};
 use embassy_nrf::saadc::Saadc;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::blocking_mutex::Mutex;
+use nrf_softdevice::Softdevice;
 
 // ─── ProMicro nRF52840 Hardware Constants ───────────────────────────
 
@@ -157,16 +158,18 @@ pub fn is_usb_connected() -> bool {
 
 /// Read the internal chip temperature.
 ///
-/// NOTE: TEMP peripheral registers (0x4000C000) are inaccessible when nrf-softdevice
-/// is enabled — the softdevice's MPU configuration blocks user-mode access.
-/// Reading them directly causes a HardFault.
+/// The TEMP peripheral (0x4000C000) is reserved by the SoftDevice, so direct
+/// register access is not allowed. This uses the official SoftDevice service
+/// call `sd_temp_get` (wrapped by nrf-softdevice as `temperature_celsius`),
+/// which blocks for ~50 µs per measurement.
 ///
-/// As a workaround, we return a placeholder value. For real temperature monitoring
-/// with softdevice, an external sensor (e.g., I2C) or SAADC-based thermistor is needed.
-///
-/// Returns temperature in decidegrees Celsius — placeholder 25.0°C.
-pub fn read_temperature() -> i16 {
-    250
+/// Returns temperature in decidegrees Celsius (0.1 °C units).
+pub fn read_temperature(sd: &Softdevice) -> i16 {
+    // I30F2: each LSB = 0.25 °C → decidegrees = bits × 5 / 2.
+    let bits = nrf_softdevice::temperature_celsius(sd)
+        .map(|t| t.to_bits())
+        .unwrap_or(100); // 25.0 °C fallback if the API errors.
+    (bits * 5 / 2) as i16
 }
 
 // ─── Battery Status Builder ──────────────────────────────────────────
@@ -174,6 +177,7 @@ pub fn read_temperature() -> i16 {
 /// Build complete device status, combining all sensors.
 /// `log_battery` should be true periodically (e.g. once per minute) to avoid log spam.
 pub async fn build_device_status(
+    sd: &Softdevice,
     saadc: &mut Saadc<'_, 1>,
     radar_powered: bool,
     log_battery: bool,
@@ -181,7 +185,7 @@ pub async fn build_device_status(
     let usb = is_usb_connected();
     let batt_mv = read_battery_mv(saadc).await;
     let batt_pct = lipo_voltage_to_pct(batt_mv);
-    let temp_decideg = read_temperature();
+    let temp_decideg = read_temperature(sd);
 
     let mut flags: u8 = 0;
     // Hi nibble (bits 4-7): radar status

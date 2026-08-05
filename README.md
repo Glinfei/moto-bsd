@@ -4,6 +4,7 @@
 [![nRF52840](https://img.shields.io/badge/MCU-nRF52840-blue?logo=nordic-semiconductor)](https://www.nordicsemi.com/Products/nRF52840)
 [![License](https://img.shields.io/badge/License-AGPL%20v3-blue)](LICENSE)
 [![Firmware](https://img.shields.io/badge/Firmware-v1.1.5-brightgreen)](.cargo/config.toml)
+[![ProMicro NRF52840](https://www.nologo.tech/product/otherboard/NRF52840.html)]
 
 基于 **nRF52840 + AT6010 60GHz 毫米波雷达** 的摩托车盲区检测（BSD）固件。实时检测后侧方盲区内的车辆，通过 **BLE 低功耗蓝牙** 上报手机 App，本地 PWM LED 提供即时视觉告警。
 

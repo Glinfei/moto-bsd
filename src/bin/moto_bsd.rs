@@ -159,6 +159,7 @@ async fn usb_serial_task(driver: Driver<'static, USBD, &'static SoftwareVbusDete
 
 /// Runs during BLE connection: BSD notifications + device status + power control.
 async fn data_producer(
+    sd: &Softdevice,
     server: &Server,
     conn: &Connection,
     saadc: &mut Saadc<'_, 1>,
@@ -210,7 +211,7 @@ async fn data_producer(
                     last_radar_active = radar_active;
                 }
                 tick = tick.wrapping_add(1);
-                update_device_status(saadc, server, conn, radar_active, tick % 12 == 0).await;
+                update_device_status(sd, saadc, server, conn, radar_active, tick % 12 == 0).await;
             }
             Either3::Third(()) => {
                 if !clear_sent {
@@ -255,13 +256,14 @@ fn send_bsd_clear(server: &Server, conn: &Connection) {
 }
 
 async fn update_device_status(
+    sd: &Softdevice,
     saadc: &mut Saadc<'_, 1>,
     server: &Server,
     conn: &Connection,
     radar_active: bool,
     log_battery: bool,
 ) {
-    let status = device::build_device_status(saadc, radar_active, log_battery).await;
+    let status = device::build_device_status(sd, saadc, radar_active, log_battery).await;
     let charging = device::is_usb_connected() && status.batt_pct < 100;
     let low = status.batt_pct < 20;
     USB_CHARGING.signal(charging);
@@ -483,7 +485,7 @@ async fn main(spawner: Spawner) {
         info!("Self-check: PN={=str} SN={=str} HW={=str} SW={=str} build={=str}",
             PN, SN, HW, SW, if GIT_DESCRIBE.is_empty() { "-" } else { GIT_DESCRIBE });
         info!("Self-check: batt={=u16}mV {=u8}pct USB={=bool} temp={=i16}",
-            batt_mv, batt_pct, usb, device::read_temperature());
+            batt_mv, batt_pct, usb, device::read_temperature(sd));
         usb_log!(INFO, "Self-check: {}mV {}% USB={} sw={}", batt_mv, batt_pct, usb, SW);
     }
 
@@ -534,7 +536,7 @@ async fn main(spawner: Spawner) {
         RADAR_PHONE_OVERRIDE.reset();
         let _ = server.bsd.radar_power_set(&1);
 
-        let data_fut = data_producer(&server, &conn, &mut saadc);
+        let data_fut = data_producer(sd, &server, &conn, &mut saadc);
         let gatt_fut = gatt_server::run(&conn, &server, |e| match e {
             ServerEvent::Bas(BatteryServiceEvent::BatteryLevelCccdWrite { notifications }) => {
                 info!("BAS battery CCCD: {}", notifications);
