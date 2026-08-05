@@ -178,7 +178,7 @@ rust-objdump -h target/thumbv7em-none-eabihf/debug/moto_bsd
 
 **问题**：调用 embassy-nrf `Temp` 返回 `SdmIncorrectInterruptConfiguration`。SoftDevice 内部使用 TEMP 做射频温度补偿，MPU 封锁了 0x4000C000 区域。
 
-**解决**：温度硬编码为 25.0°C（`read_temperature()` 返回 `250`）。SoftDevice 不暴露温度读数给应用，需外置传感器（I2C 或 SAADC 热敏电阻）。
+**解决**：不直接碰寄存器，改用 SoftDevice 官方服务调用 `sd_temp_get`（nrf-softdevice 封装为 `nrf_softdevice::temperature_celsius(&sd)`）。每次阻塞约 50µs，返回 0.25°C 精度结温，换算 decidegC：`bits × 5 / 2`。
 
 ### 5. HardwareVbusDetect 与 SoftDevice 冲突
 
@@ -392,7 +392,7 @@ probe-rs erase --chip nRF52840_xxAA --speed 10000
 ## 未来改进方向
 
 1. **双区 Bootloader**：编译 DUALBANK_FW=1，DFU 失败自动回退
-2. **温度传感器**：外接 I2C/SAADC 热敏电阻替代硬编码
+2. **温度标定**：与外部温度计对比，为结温 vs 环境温度建立偏移校准
 3. **更智能的告警**：根据目标停留时间、相对速度变化趋势动态调整
 4. **低功耗优化**：BLE 未连接时进入 System ON Sleep
 5. **配置持久化**：用户通过 BLE 修改的阈值保存到 Flash

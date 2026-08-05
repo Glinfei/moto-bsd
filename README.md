@@ -4,9 +4,9 @@
 [![nRF52840](https://img.shields.io/badge/MCU-nRF52840-blue?logo=nordic-semiconductor)](https://www.nordicsemi.com/Products/nRF52840)
 [![License](https://img.shields.io/badge/License-AGPL%20v3-blue)](LICENSE)
 [![Firmware](https://img.shields.io/badge/Firmware-v1.1.5-brightgreen)](.cargo/config.toml)
-[![ProMicro NRF52840](https://www.nologo.tech/product/otherboard/NRF52840.html)]
+[![Board](https://img.shields.io/badge/Board-ProMicro%20NRF52840-orange)](https://www.nologo.tech/product/otherboard/NRF52840.html)
 
-基于 **nRF52840 + AT6010 60GHz 毫米波雷达** 的摩托车盲区检测（BSD）固件。实时检测后侧方盲区内的车辆，通过 **BLE 低功耗蓝牙** 上报手机 App，本地 PWM LED 提供即时视觉告警。
+基于 [ProMicro NRF52840 开发板](https://www.nologo.tech/product/otherboard/NRF52840.html) + **AT6010 60GHz 毫米波雷达** 的摩托车盲区检测（BSD）固件。实时检测后侧方盲区内的车辆，通过 **BLE 低功耗蓝牙** 上报手机 App，本地 PWM LED 提供即时视觉告警。
 
 > 🎯 **设计目标**：摩托车后视镜盲区覆盖，低成本、低功耗、高可靠。MCU 本地实时决策（微秒级），手机端显示详情 + 记录。
 
@@ -20,7 +20,6 @@
 - [BSD 数据透传](#-bsd-数据透传)
 - [BLE GATT 协议](#-ble-gatt-协议)
 - [快速开始](#-快速开始)
-- [构建与烧录](#-构建与烧录)
 - [DFU OTA 升级](#-dfu-ota-升级)
 - [调试工具](#-调试工具)
 - [项目结构](#-项目结构)
@@ -84,6 +83,17 @@
 | P0.13 | 雷达电源 EN | 输出 | HIGH=ON, LOW=OFF |
 | P0.15 | LED PWM | 输出 | 状态指示灯（低电平有效） |
 
+### 开发板 (ProMicro NRF52840)
+
+硬件基于 [ProMicro NRF52840](https://www.nologo.tech/product/otherboard/NRF52840.html)（nologo，Pro Micro / Nice!Nano 兼容引脚）。板载 nRF52840（Cortex-M4F @64MHz，1MB Flash / 256KB RAM）与蓝牙 5.0 板载天线，支持 3.7V 锂电池充放电（B+/B- 接口，充电电流 100mA；连接 BOOST 后升至 300mA，需搭配 ≥500mAh 电池）。
+
+本工程利用了该板的两个特性：
+
+- **P0.13 软件电源开关** — 拉低可切断 3.3V/VCC 电源，恰好用作雷达电源控制（HIGH=ON）
+- **UF2 烧录** — 0.5s 内连按两次 RST 进入 USB 磁盘模式，拖入 `.uf2` 即可升级（详见[DFU OTA 升级](#-dfu-ota-升级)）
+
+引脚图、尺寸图及完整文档见[官方页面](https://www.nologo.tech/product/otherboard/NRF52840.html)。
+
 ---
 
 ## ✨ 功能特性
@@ -95,6 +105,7 @@
 - 📱 **BLE 实时推送** — 摘要（1 字节左右有无目标）+ 详情（全目标列表）双通道通知
 - 💡 **状态 LED** — 仅指示雷达/充电/电量状态，告警判定完全交给手机 App
 - 🔋 **电池监测** — 电压 + 百分比 + 充放电状态, 5 秒周期上报
+- 🌡️ **温度监测** — 经 SoftDevice `sd_temp_get` 读取芯片结温（0.25°C 精度），随 device_status 上报
 
 ### 电源管理
 
@@ -370,6 +381,9 @@ probe-rs download --chip nRF52840_xxAA --speed 10000 \
 
 # 全片擦除 (救砖)
 probe-rs erase --chip nRF52840_xxAA --speed 10000
+
+# 烧录Adafruit bootloader
+probe-rs download --chip nRF52840_xxAA --binary-format hex ./xiao_nrf52840_ble_bootloader-0.11.0_s140_7.3.0.hex
 ```
 
 ### 手机端验证
@@ -645,7 +659,7 @@ crates.io 版 `nrf-softdevice` 依赖 `nrf52840-pac`，与 `embassy-nrf` 的 `nr
 
 ### 2. TEMP 外设被 SoftDevice 封锁
 
-调用 `Temp` 返回 `SdmIncorrectInterruptConfiguration`。SoftDevice 内部使用 TEMP 做射频温度补偿，MPU 封锁了外设寄存器。**解决**: 温度硬编码 25°C，后续需外接传感器。
+调用 nrf-hal 的 `Temp` 或直接操作 TEMP 寄存器（0x4000C000）都不可行——SoftDevice 内部使用 TEMP 做射频温度补偿，MPU 封锁了外设寄存器，直接访问会 HardFault。**解决**: 改用 SoftDevice 官方服务调用 `sd_temp_get`（nrf-softdevice 封装为 `temperature_celsius`），阻塞约 50µs，返回 0.25°C 精度结温，换算 decidegC：`bits × 5 / 2`。
 
 ### 3. HardwareVbusDetect 与 SoftDevice 冲突
 
@@ -699,7 +713,7 @@ OTA 升级失败会导致整砖。**解决**: `--dev-type 0x0052 --sd-req 0x0123
 - [x] 手机修改设备名称 (BLE 特征值 + Flash 持久化)
 - [x] 配置持久化到 Flash
 - [x] USB 充电状态指示灯 (最高优先级)
-- [ ] 外接温度传感器 (I2C/热敏电阻)
+- [x] 芯片温度读取 (SoftDevice sd_temp_get, 0.25°C 精度)
 - [ ] 双区 Bootloader (DUALBANK_FW=1, DFU 失败自动回退)
 - [ ] BLE 阈值远程配置 (App 改参数无需刷固件)
 - [ ] 蜂鸣器/振动马达告警
@@ -754,5 +768,5 @@ OTA 升级失败会导致整砖。**解决**: `--dev-type 0x0052 --sd-req 0x0123
 
 ---
 
-> 💬 **作者**: Gan Linfei <gan.linfei@outlook.com>
+> 💬 **作者**: Gan Linfei <gan.linfei@outlook.com> · [glinfei.space](https://www.glinfei.space)
 > 🏍️ **项目**: 为摩托车骑行安全而生。欢迎 Issue / PR 贡献！
